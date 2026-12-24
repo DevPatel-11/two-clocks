@@ -2,11 +2,12 @@
 
 Each pass runs the same tensor operations on the same shapes as the reference,
 so its FP16 results should be bit-identical (tools/probe.py checks this).
-Two things change: the KV cache is preallocated, and a prefill chunk can stop
-after any layer and resume later.
+Attention goes through Transformers' own SDPA wrapper, because the wrapper's
+arguments decide which kernel PyTorch picks. Two things change: the KV cache is
+preallocated, and a prefill chunk can stop after any layer and resume later.
 """
 import torch
-import torch.nn.functional as F
+from transformers.integrations.sdpa_attention import sdpa_attention_forward
 
 CHUNK = 128
 
@@ -30,8 +31,8 @@ class State:
 class PrefillChunk:
     """One chunk in flight: `layer` is the next layer to run."""
 
-    def __init__(self, state, hidden, mask, causal):
-        self.state, self.hidden, self.mask, self.causal = state, hidden, mask, causal
+    def __init__(self, state, hidden, mask):
+        self.state, self.hidden, self.mask = state, hidden, mask
         self.layer = 0
 
 
@@ -43,13 +44,12 @@ class LeanModel:
         self.device, self.dtype = device, target.lm_head.weight.dtype
         self.heads, self.kv_heads = config.num_attention_heads, config.num_key_value_heads
         self.head_dim = getattr(config, "head_dim", None) or config.hidden_size // self.heads
-        self.repeat = self.heads // self.kv_heads
         with torch.inference_mode():
             probe = torch.empty(1, dtype=self.dtype, device=device)
             cos, sin = target.model.rotary_emb(probe, torch.arange(max_positions, device=device)[None])
         self.cos, self.sin = cos[:, None], sin[:, None]
 
-    def _attention(self, attn, i, state, q, k, v, start, mask, causal):
+    def _attention(self, attn, i, state, q, k, v, start, mask):
         """q, k, v: projected inputs [1, n, features] of one request."""
         n = q.shape[1]
         q = q.view(1, n, self.heads, self.head_dim).transpose(1, 2)
@@ -61,21 +61,17 @@ class LeanModel:
         end = start + n
         state.keys[i][:, :, start:end] = k
         state.values[i][:, :, start:end] = v
-        k, v = self._repeat(state.keys[i][:, :, :end]), self._repeat(state.values[i][:, :, :end])
-        out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, is_causal=causal)
-        return out.transpose(1, 2).reshape(1, n, -1)
+        out, _ = sdpa_attention_forward(attn, q, state.keys[i][:, :, :end], state.values[i][:, :, :end],
+                                        mask, scaling=attn.scaling)
+        return out.reshape(1, n, -1)
 
-    def _repeat(self, x):
-        b, h, n, d = x.shape
-        return x[:, :, None].expand(b, h, self.repeat, n, d).reshape(b, h * self.repeat, n, d)
-
-    def _layer(self, i, x, states, starts, mask=None, causal=False):
+    def _layer(self, i, x, states, starts, mask=None):
         """x is [requests, n, hidden]. Attention runs per request, the rest together."""
         layer = self.layers[i]
         attn = layer.self_attn
         h = layer.input_layernorm(x)
         q, k, v = attn.q_proj(h), attn.k_proj(h), attn.v_proj(h)
-        out = [self._attention(attn, i, s, q[j:j + 1], k[j:j + 1], v[j:j + 1], starts[j], mask, causal)
+        out = [self._attention(attn, i, s, q[j:j + 1], k[j:j + 1], v[j:j + 1], starts[j], mask)
                for j, s in enumerate(states)]
         x = x + attn.o_proj(out[0] if len(out) == 1 else torch.cat(out))
         return x + layer.mlp(layer.post_attention_layernorm(x))
@@ -84,17 +80,17 @@ class LeanModel:
         n, start = len(ids), state.length
         hidden = self.embed(torch.tensor([ids], device=self.device))
         # Same choice as Transformers: no mask for a first chunk or a single token.
+        # Its wrapper then sets is_causal for the first chunk.
         mask = None
         if start and n > 1:
             mask = torch.ones(n, start + n, dtype=torch.bool, device=self.device).tril(start)[None, None]
-        return PrefillChunk(state, hidden, mask, causal=not start and n > 1)
+        return PrefillChunk(state, hidden, mask)
 
     def advance(self, chunk, layers):
         """Run up to `layers` more layers. Returns True when the chunk is finished."""
         stop = min(chunk.layer + layers, len(self.layers))
         for i in range(chunk.layer, stop):
-            chunk.hidden = self._layer(i, chunk.hidden, [chunk.state], [chunk.state.length],
-                                       chunk.mask, chunk.causal)
+            chunk.hidden = self._layer(i, chunk.hidden, [chunk.state], [chunk.state.length], chunk.mask)
         chunk.layer = stop
         if stop < len(self.layers):
             return False
