@@ -19,3 +19,13 @@ def summarize(fixture, trial, expected):
         result["p95_worst_gap_ms"] = p95(
             [max(b - a for a, b in zip(commit[rid], commit[rid][1:])) for rid in steady])
     return result
+
+
+def latency_points(base, ours):
+    """One trace's normalized score out of 20, and the speedup behind it."""
+    pressure = "p95_worst_gap_ms" in base
+    metric = "p95_worst_gap_ms" if pressure else "p95_ttft_ms"
+    guards = ["makespan_ms", "p95_ttft_ms"] if pressure else ["makespan_ms"]
+    speedup = base[metric] / ours[metric]
+    eligible = ours["exact_fraction"] == 1 and all(ours[g] <= 1.25 * base[g] for g in guards)
+    return (20 * min(1, speedup / 2) if eligible else 0.0), speedup

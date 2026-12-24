@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tests.helpers import public_fixture, random_fixture
 from twoclocks import driver, engine
 from twoclocks.baseline import BaselineEngine
-from twoclocks.metrics import summarize
+from twoclocks.metrics import latency_points, summarize
 
 clock = SimpleNamespace(now=0.0)
 fake_time = SimpleNamespace(perf_counter=lambda: clock.now / 1000,
@@ -75,25 +75,19 @@ def run(eng, fixture):
     return summarize(fixture, out, out["token_ids"])
 
 
-def points(fixture, base, ours):
-    key = "p95_worst_gap_ms" if "p95_worst_gap_ms" in base else "p95_ttft_ms"
-    guards = ["makespan_ms"] + (["p95_ttft_ms"] if key != "p95_ttft_ms" else [])
-    ok = all(ours[g] <= 1.25 * base[g] for g in guards)
-    return 20 * min(1, base[key] / (2 * ours[key])) if ok else 0.0, base[key] / ours[key]
-
-
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--decode", type=float, default=16)
-    p.add_argument("--hf-decode", type=float, default=40)
-    p.add_argument("--chunk", type=float, default=90)
-    p.add_argument("--chunk-floor", type=float, default=35, help="cost of a very short chunk")
+    p.add_argument("--decode", type=float, default=20)
+    p.add_argument("--hf-decode", type=float, default=38)
+    p.add_argument("--chunk", type=float, default=28)
+    p.add_argument("--short-chunk", type=float, default=32, help="any chunk under 128 tokens")
+    p.add_argument("--hf-chunk", type=float, default=36)
     p.add_argument("--traces", type=int, default=12)
     p.add_argument("--gaps", type=float, nargs="+", default=[60, 80, 100, 130, 160])
     p.add_argument("--overloads", type=float, nargs="+", default=[1.2, 1.5, 2.0])
     a = p.parse_args()
-    chunk = lambda n: max(a.chunk_floor, a.chunk * n / 128)
-    costs = SimpleNamespace(decode=a.decode, hf_decode=a.hf_decode, chunk=chunk, hf_chunk=chunk)
+    costs = SimpleNamespace(decode=a.decode, hf_decode=a.hf_decode, hf_chunk=lambda n: a.hf_chunk,
+                            chunk=lambda n: a.chunk if n == 128 else a.short_chunk)
     context = SimpleNamespace(target=FakeTarget(costs), device="cpu", eos_id=0, max_active=8)
     model = FakeModel(costs)
     burst = [public_fixture("burst")] + [random_fixture(s) for s in range(a.traces)]
@@ -101,7 +95,7 @@ def main():
     base = {id(f): run(BaselineEngine(context), f) for f in burst + pressure}
 
     def score(make):
-        rows = [[points(f, base[id(f)], run(make(), f)) for f in family] for family in (burst, pressure)]
+        rows = [[latency_points(base[id(f)], run(make(), f)) for f in family] for family in (burst, pressure)]
         return "  ".join(f"{name} mean {statistics.mean(r[0] for r in row):5.2f} min {min(r[0] for r in row):5.2f} "
                          f"public x{row[0][1]:.2f}" for name, row in zip(("burst", "pressure"), rows))
 
