@@ -90,7 +90,7 @@ class GpuFp16Tests(unittest.TestCase):
             for i in range(0, n, 128):
                 context.target(input_ids=torch.tensor([prompt[i:i + 128]], device="cuda"),
                                past_key_values=cache, use_cache=True)
-                chunk = lean.begin(state, prompt[i:i + 128])
+                chunk = lean.begin(state, prompt[i:i + 128], final=i + 128 >= n)
                 while not lean.advance(chunk, layers):
                     pass
             runs.append((n, cache, state))

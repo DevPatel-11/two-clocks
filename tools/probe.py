@@ -1,4 +1,4 @@
-"""Measure forward costs, and whether lean and batched passes are bit-identical.
+"""Measure forward costs, and check that lean passes are bit-identical.
 
 --random uses random weights of the real shape (no download, local only).
 """
@@ -13,6 +13,7 @@ import torch
 from transformers import DynamicCache, Qwen2Config, Qwen2ForCausalLM
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from twoclocks.greedy import lowest_argmax
 from twoclocks.lean import LeanModel, State
 
 
@@ -52,7 +53,10 @@ def main():
     parser.add_argument("--inputs", type=Path, default=Path("public-inputs.json"))
     args = parser.parse_args()
     target = load(args.random)
+    begin = time.perf_counter()
     lean = LeanModel(target, "cuda")
+    torch.cuda.synchronize()
+    build_s = time.perf_counter() - begin
     if args.random:
         g = torch.Generator().manual_seed(1)
         prompts = [torch.randint(0, 151000, (n,), generator=g).tolist() for n in (128, 200, 512, 300, 129, 768, 77, 256)]
@@ -61,79 +65,67 @@ def main():
         prompts = [r["prompt_ids"] for r in inputs["burst"][:7] + inputs["pressure"][4:5]]
 
     # Reference pass: Transformers, one request at a time.
-    steps, ref_logits, ref_tokens = 16, [], []
+    steps, ref_caches, ref_tokens = 16, [], []
     for p in prompts:
-        cache, rows, toks = DynamicCache(), [], []
+        cache, toks = DynamicCache(), []
         for i in range(0, len(p), 128):
             out = target(input_ids=torch.tensor([p[i:i + 128]], device="cuda"), past_key_values=cache,
                          use_cache=True, logits_to_keep=1).logits[0, -1]
         for _ in range(steps):
-            rows.append(out.cpu())
-            toks.append(int(out.argmax()))
+            toks.append(lowest_argmax(out))
             out = target(input_ids=torch.tensor([[toks[-1]]], device="cuda"), past_key_values=cache,
                          use_cache=True, logits_to_keep=1).logits[0, -1]
-        ref_logits.append(rows)
+        ref_caches.append(cache)
         ref_tokens.append(toks)
 
     def prefill(p, slice_layers=5):
         state = State(lean, 832)
         for i in range(0, len(p), 128):
-            chunk = lean.begin(state, p[i:i + 128])
+            chunk = lean.begin(state, p[i:i + 128], final=i + 128 >= len(p))
             while not lean.advance(chunk, slice_layers):
                 pass
-        return state, lean.logits(chunk.hidden)[0]
+        return state, lean.first_token(chunk)
 
-    report = {"gpu": torch.cuda.get_device_name(0)}
-    prefilled = [prefill(p) for p in prompts]
-    report["prefill_bit_identical"] = sum(torch.equal(l.cpu(), r[0]) for (_, l), r in zip(prefilled, ref_logits))
-    margins = [float(torch.topk(r.float(), 2).values.diff().abs()) for rows in ref_logits for r in rows]
-    report["margins_below"] = {str(m): sum(x <= m for x in margins) for m in (0, 0.016, 0.032, 0.07, 0.13, 0.25)}
-
-    # Forced decoding on the reference tokens, so every row stays comparable.
-    for size in (1, 2, 3, 4, 8):
-        same = flips = total = 0
-        worst = 0.0
-        for g in range(0, len(prompts), size):
-            group = list(range(g, min(g + size, len(prompts))))
-            if len(group) < size:
-                continue
-            states = [prefilled[j][0] for j in group]
-            for j, s in zip(group, states):
-                s.length = len(prompts[j])
-            for t in range(steps - 1):
-                out = lean.decode(states, [ref_tokens[j][t] for j in group]).cpu()
-                for row, j in zip(out, group):
-                    want = ref_logits[j][t + 1]
-                    total += 1
-                    same += torch.equal(row, want)
-                    flips += int(row.argmax()) != int(want.argmax())
-                    worst = max(worst, float((row.float() - want.float()).abs().max()))
-        report[f"decode_batch_{size}"] = {"rows": total, "bit_identical": same, "argmax_flips": flips,
-                                          "max_logit_diff": round(worst, 4)}
-
-    def hf_decode():
-        cache_hf.crop(400)
-        target(input_ids=one, past_key_values=cache_hf, use_cache=True, logits_to_keep=1)
+    report = {"gpu": torch.cuda.get_device_name(0), "build_s": round(build_s, 1)}
+    states, wrong = [], 0
+    for p, cache, want in zip(prompts, ref_caches, ref_tokens):
+        state, token = prefill(p)
+        for t in want:
+            wrong += token != t
+            token = lean.decode(state, t)
+        states.append(state)
+    report["wrong_tokens"] = wrong
+    report["caches_bit_identical"] = sum(
+        all(torch.equal(s.kv[i, 0, :, :, :s.length], c.layers[i].keys)
+            and torch.equal(s.kv[i, 1, :, :, :s.length], c.layers[i].values) for i in range(lean.layer_count))
+        for s, c in zip(states, ref_caches))
 
     ids = (prompts[2] * 2)[:768]
-    cache_hf, one = DynamicCache(), torch.tensor([[5]], device="cuda")
-    target(input_ids=torch.tensor([ids[:400]], device="cuda"), past_key_values=cache_hf, use_cache=True, logits_to_keep=1)
-    report["hf_decode"] = timed(hf_decode)
+    state = states[0]
 
-    states = [s for s, _ in prefilled]
-    for size in (1, 2, 4, 8):
-        def run():
-            for s in states[:size]:
-                s.length = 400
-            lean.decode(states[:size], [5] * size)
-        report[f"lean_decode_{size}"] = timed(run)
+    def hf(n, start):
+        cache = DynamicCache()
+        target(input_ids=torch.tensor([ids[:start]], device="cuda"), past_key_values=cache, use_cache=True, logits_to_keep=1)
+        x = torch.tensor([ids[:n]], device="cuda")
+        return lambda: target(input_ids=x, past_key_values=cache, use_cache=True, logits_to_keep=1)
 
-    for n, start in ((32, 384), (64, 384), (128, 0), (128, 384), (128, 640)):
+    def decode():
+        state.length = 400
+        lean.decode(state, 5)
+
+    def chunk(n, start, final=False):
         def run():
-            states[0].length = start
-            lean.advance(lean.begin(states[0], ids[:n]), 99)
-        report[f"lean_prefill_{n}_after_{start}"] = timed(run)
-    print(json.dumps(report, indent=1))
+            state.length = start
+            lean.advance(lean.begin(state, ids[:n], final), 99)
+        return run
+
+    report["hf_decode"] = timed(hf(1, 400))
+    report["hf_chunk_128"] = timed(hf(128, 128), 6)
+    report["decode"] = timed(decode)
+    for n, start in ((32, 384), (100, 384), (128, 0), (128, 384), (128, 640)):
+        report[f"chunk_{n}_after_{start}"] = timed(chunk(n, start))
+    report["peak_mib"] = round(torch.cuda.max_memory_allocated() / 2**20)
+    print(json.dumps(report))
 
 
 main()

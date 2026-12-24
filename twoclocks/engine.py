@@ -10,9 +10,8 @@ from collections import deque
 
 import torch
 
-from .lean import LeanModel, State
+from .lean import CHUNK, LeanModel, State
 
-CHUNK = 128
 GAP_TARGET_MS = 100.0
 # With many streams the target is out of reach. Then allow this multiple of the
 # time one decode of every stream takes, so prefill always keeps a share.
@@ -28,7 +27,7 @@ def shared_model(context):
         # Keeping the target alive stops Python from reusing its id.
         _models[key] = (context.target, LeanModel(context.target, context.device))
     model = _models[key][1]
-    model.resident = None  # no request state survives from an earlier replay
+    model.forget()  # no request state survives from an earlier replay
     return model
 
 
@@ -100,7 +99,8 @@ class Engine:
         start = _now_ms()
         if request.chunk is None:
             at = request.state.length
-            request.chunk = self.model.begin(request.state, request.prompt[at:at + CHUNK])
+            request.chunk = self.model.begin(request.state, request.prompt[at:at + CHUNK],
+                                             final=at + CHUNK >= len(request.prompt))
         before = request.chunk.layer
         done = self.model.advance(request.chunk, layers)
         ran = request.chunk.layer - before

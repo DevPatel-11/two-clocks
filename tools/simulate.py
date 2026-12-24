@@ -37,7 +37,7 @@ class FakeModel:
     def __init__(self, costs):
         self.costs = costs
 
-    def begin(self, state, ids):
+    def begin(self, state, ids, final=True):
         return SimpleNamespace(state=state, n=len(ids), layer=0)
 
     def advance(self, chunk, layers):
