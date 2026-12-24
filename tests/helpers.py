@@ -21,11 +21,15 @@ def tiny_context(device="cpu", dtype=torch.float64, seed=0):
 
 
 def public_fixture(name, seed=0):
-    """The public trace shape with random token IDs in place of tokenized text."""
+    """The public trace with random token IDs in place of tokenized text.
+
+    As in the kit, prompts on the same topic are prefixes of one another.
+    """
     rng = random.Random(seed)
+    topics = [[rng.randrange(VOCAB) for _ in range(768)] for _ in range(8)]
     rows = json.loads((ROOT / "public-workloads.json").read_text(encoding="utf-8"))[name]
     return [dict(request_id=r["request_id"], arrival_ms=r["arrival_ms"], steady=r.get("steady", False),
-                 prompt_ids=[rng.randrange(VOCAB) for _ in range(r["prompt_tokens"])],
+                 prompt_ids=topics[r["topic"]][:r["prompt_tokens"]],
                  output_tokens=r["output_tokens"]) for r in rows]
 
 

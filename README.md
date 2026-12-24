@@ -1,6 +1,18 @@
 # Drafts on Two Clocks
 
-Status: the target-only baseline is done. The optimized and ablation engines are not written yet.
+An exact-output serving engine for Qwen2.5-1.5B on one T4. It has three parts:
+
+1. **Cheaper passes.** Everything between two attention calls is captured once as a CUDA graph and replayed. The kernels and tensor shapes stay the same, so FP16 results stay bit-identical.
+2. **Deadline scheduling.** Each stream has a deadline for its next token. Spare time goes to prefill, which can pause between layers, or to the stream closest to finishing.
+3. **Chunk reuse.** A prefill chunk is copied when an earlier request in the same replay had the same tokens up to that point.
+
+Requests are never batched together. On a T4, batched decodes never matched the reference bits, and one wrong token loses a trace's latency points.
+
+| Variant | Model passes and chunk reuse | Order of work |
+| --- | --- | --- |
+| `baseline` | Transformers, no reuse | Fixed |
+| `ablation` | Ours | Fixed, same as the baseline |
+| `optimized` | Ours | Deadline scheduler |
 
 ## Run on a Colab T4
 
@@ -9,7 +21,7 @@ Open `colab.ipynb` in Colab, select a T4 GPU, upload `two-clocks.zip` to `/conte
 Once the environment is set up, this one command reproduces `results/practice.json`:
 
 ```bash
-python benchmark/prepare_inputs.py --out public-inputs.json && python practice.py
+python benchmark/prepare_inputs.py --out public-inputs.json && python practice.py --variants baseline optimized ablation
 ```
 
 ## Test locally
@@ -20,7 +32,16 @@ These use small random models and download nothing. The GPU test is skipped with
 python -m unittest tests.test_contract tests.test_schedule tests.test_exact
 ```
 
-`python tools/fullsize_check.py` runs both traces on a random model of the real size, to check memory.
+Other tools:
+
+| Command | Use |
+| --- | --- |
+| `python tools/probe.py` | Cost of each pass, and whether caches are bit-identical |
+| `python tools/profile_decode.py` | GPU kernels inside one decode |
+| `python tools/envelope.py` | Scores random traces drawn from the official limits |
+| `python tools/simulate.py` | Tries scheduler settings on a virtual clock |
+| `python tools/gaps.py results/practice.json` | Explains the worst streaming gaps |
+| `python tools/fullsize_check.py` | Memory check on a random model of the real size |
 
 ## Where things are
 
@@ -28,6 +49,8 @@ python -m unittest tests.test_contract tests.test_schedule tests.test_exact
 | --- | --- |
 | `submission.py` | Judge adapter, `make_engine(context, variant)` |
 | `twoclocks/baseline.py` | FIFO baseline: decode every stream, then one 128-token prefill chunk |
+| `twoclocks/engine.py` | Optimized and ablation engines: scheduler and chunk reuse |
+| `twoclocks/lean.py` | Graph-based passes with the reference's bits |
 | `twoclocks/oracle.py` | Expected tokens: each request run alone |
 | `twoclocks/greedy.py` | Argmax with the lowest ID winning ties |
 | `twoclocks/driver.py` | Replay, pressure trigger, contract checks, timestamps |
