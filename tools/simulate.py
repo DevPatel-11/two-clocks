@@ -88,6 +88,7 @@ def main():
     p.add_argument("--chunk", type=float, default=28)
     p.add_argument("--short-chunk", type=float, default=32, help="any chunk under 128 tokens")
     p.add_argument("--hf-chunk", type=float, default=36)
+    p.add_argument("--no-sharing", action="store_true", help="give every prompt unrelated tokens")
     p.add_argument("--traces", type=int, default=12)
     p.add_argument("--gaps", type=float, nargs="+", default=[60, 80, 100, 130, 160])
     p.add_argument("--overloads", type=float, nargs="+", default=[1.2, 1.5, 2.0])
@@ -96,8 +97,8 @@ def main():
                             chunk=lambda n: a.chunk if n == 128 else a.short_chunk)
     context = SimpleNamespace(target=FakeTarget(costs), device="cpu", eos_id=0, max_active=8)
     model = FakeModel(costs)
-    burst = [public_fixture("burst")] + [random_fixture(s) for s in range(a.traces)]
-    pressure = [public_fixture("pressure")] + [random_fixture(s, pressure=True) for s in range(a.traces)]
+    burst = [public_fixture("burst")] + [random_fixture(s, sharing=not a.no_sharing) for s in range(a.traces)]
+    pressure = [public_fixture("pressure")] + [random_fixture(s, pressure=True, sharing=not a.no_sharing) for s in range(a.traces)]
     base = {id(f): run(BaselineEngine(context), f) for f in burst + pressure}
 
     def score(make):
