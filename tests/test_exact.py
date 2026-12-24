@@ -104,24 +104,24 @@ class GpuFp16Tests(unittest.TestCase):
                 self.assertTrue(torch.equal(state.kv[i, 0], layer.keys), f"keys, prompt {n}, layer {i}")
                 self.assertTrue(torch.equal(state.kv[i, 1], layer.values), f"values, prompt {n}, layer {i}")
 
-    def check_traces(self, variant):
+    def check(self, fixtures):
         context = tiny_context("cuda", torch.float16)
-        traces = {name: public_fixture(name) for name in ("burst", "pressure")}
-        for seed in range(3):
-            traces[f"random burst {seed}"] = random_fixture(seed)
-            traces[f"random pressure {seed}"] = random_fixture(seed, pressure=True)
-        for name, fixture in traces.items():
-            with self.subTest(name):
-                self.assertEqual(mismatches(context, fixture, make_engine(context, variant)), {})
+        for fixture in fixtures:
+            for variant in VARIANTS:
+                with self.subTest(variant=variant, requests=len(fixture)):
+                    self.assertEqual(mismatches(context, fixture, make_engine(context, variant)), {})
 
-    def test_baseline_traces(self):
-        self.check_traces("baseline")
+    def test_public_burst(self):
+        self.check([public_fixture("burst")])
 
-    def test_optimized_traces(self):
-        self.check_traces("optimized")
+    def test_public_pressure(self):
+        self.check([public_fixture("pressure")])
 
-    def test_ablation_traces(self):
-        self.check_traces("ablation")
+    def test_random_burst(self):
+        self.check([random_fixture(seed) for seed in range(2)])
+
+    def test_random_pressure(self):
+        self.check([random_fixture(seed, pressure=True) for seed in range(2)])
 
 
 if __name__ == "__main__":

@@ -15,7 +15,7 @@ from .lean import CHUNK, LeanModel, State
 GAP_TARGET_MS = 100.0
 # With many streams the target is out of reach. Then allow this multiple of the
 # time one decode of every stream takes, so prefill always keeps a share.
-OVERLOAD = 1.5
+OVERLOAD = 1.2
 
 _models = {}
 
