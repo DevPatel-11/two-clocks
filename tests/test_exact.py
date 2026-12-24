@@ -12,14 +12,15 @@ from twoclocks.lean import LeanModel, State
 from twoclocks.oracle import first_mismatch, oracle_tokens
 
 
-def mismatches(context, fixture, engine):
+def expected_tokens(context, fixture):
+    return {r["request_id"]: oracle_tokens(context.target, context.device, r) for r in fixture}
+
+
+def mismatches(expected, fixture, engine):
+    """First wrong token index by request, for requests that are not exact."""
     out = replay(engine, fixture)["token_ids"]
-    found = {}
-    for r in fixture:
-        at = first_mismatch(oracle_tokens(context.target, context.device, r), out[r["request_id"]])
-        if at is not None:
-            found[r["request_id"]] = at
-    return found
+    found = {rid: first_mismatch(want, out[rid]) for rid, want in expected.items()}
+    return {rid: at for rid, at in found.items() if at is not None}
 
 
 class SkipsAToken(BaselineEngine):
@@ -64,15 +65,18 @@ class CpuTests(unittest.TestCase):
 
     def test_public_shapes(self):
         for name in ("burst", "pressure"):
+            fixture = public_fixture(name)
+            expected = expected_tokens(self.context, fixture)
             for variant in VARIANTS:
                 with self.subTest(name, variant=variant):
-                    self.assertEqual(mismatches(self.context, public_fixture(name),
-                                                make_engine(self.context, variant)), {})
+                    self.assertEqual(mismatches(expected, fixture, make_engine(self.context, variant)), {})
 
     def test_broken_engines_are_caught(self):
+        fixture = public_fixture("burst")
+        expected = expected_tokens(self.context, fixture)
         for broken in (SkipsAToken, SharesACache):
             with self.subTest(broken.__name__):
-                self.assertNotEqual(mismatches(self.context, public_fixture("burst"), broken(self.context)), {})
+                self.assertNotEqual(mismatches(expected, fixture, broken(self.context)), {})
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "needs CUDA")
@@ -108,9 +112,10 @@ class GpuFp16Tests(unittest.TestCase):
     def check(self, fixtures):
         context = tiny_context("cuda", torch.float16)
         for fixture in fixtures:
+            expected = expected_tokens(context, fixture)
             for variant in VARIANTS:
                 with self.subTest(variant=variant, requests=len(fixture)):
-                    self.assertEqual(mismatches(context, fixture, make_engine(context, variant)), {})
+                    self.assertEqual(mismatches(expected, fixture, make_engine(context, variant)), {})
 
     def test_public_burst(self):
         self.check([public_fixture("burst")])

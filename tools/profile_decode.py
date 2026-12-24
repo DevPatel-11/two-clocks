@@ -43,6 +43,12 @@ def main():
         lean.decode(state, 5)
     kernels = [e for e in prof.events() if e.device_type == torch.autograd.DeviceType.CUDA]
     print(f"GPU busy {sum(e.device_time for e in kernels) / 1000:.1f} ms over {len(kernels)} events")
+    totals = {}
+    for e in kernels:
+        count, spent = totals.get(e.name, (0, 0))
+        totals[e.name] = count + 1, spent + e.device_time
+    for name, (count, spent) in sorted(totals.items(), key=lambda kv: -kv[1][1])[:16]:
+        print(f"  {spent / 1000:6.2f} ms  {count:4}x  {name[:110]}")
     with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as prof:
         attend(5)
     print("one attention:", [(e.name[:60], round(e.device_time)) for e in prof.events()
