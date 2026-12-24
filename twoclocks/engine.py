@@ -25,8 +25,9 @@ def shared_model(context):
     """Weights views, buffers and graphs are immutable between replays, so keep them."""
     key = id(context.target)
     if key not in _models:
-        _models[key] = LeanModel(context.target, context.device)
-    model = _models[key]
+        # Keeping the target alive stops Python from reusing its id.
+        _models[key] = (context.target, LeanModel(context.target, context.device))
+    model = _models[key][1]
     model.resident = None  # no request state survives from an earlier replay
     return model
 

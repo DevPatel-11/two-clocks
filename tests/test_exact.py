@@ -2,11 +2,13 @@
 import unittest
 
 import torch
+from transformers import DynamicCache
 
 from tests.helpers import public_fixture, random_fixture, tiny_context
-from submission import make_engine
+from submission import VARIANTS, make_engine
 from twoclocks.baseline import BaselineEngine
 from twoclocks.driver import replay
+from twoclocks.lean import LeanModel, State
 from twoclocks.oracle import first_mismatch, oracle_tokens
 
 
@@ -62,9 +64,10 @@ class CpuTests(unittest.TestCase):
 
     def test_public_shapes(self):
         for name in ("burst", "pressure"):
-            with self.subTest(name):
-                self.assertEqual(mismatches(self.context, public_fixture(name),
-                                            make_engine(self.context, "baseline")), {})
+            for variant in VARIANTS:
+                with self.subTest(name, variant=variant):
+                    self.assertEqual(mismatches(self.context, public_fixture(name),
+                                                make_engine(self.context, variant)), {})
 
     def test_broken_engines_are_caught(self):
         for broken in (SkipsAToken, SharesACache):
@@ -76,7 +79,32 @@ class CpuTests(unittest.TestCase):
 class GpuFp16Tests(unittest.TestCase):
     """Same precision and device type as the judge, on the small model."""
 
-    def test_public_and_envelope_traces(self):
+    @torch.inference_mode()
+    def test_lean_model_keeps_the_same_bits(self):
+        """KV caches must equal Transformers' bit for bit, whatever the slicing."""
+        context = tiny_context("cuda", torch.float16)
+        lean, runs = LeanModel(context.target, "cuda"), []
+        for n, layers in ((1, 1), (127, 2), (128, 1), (129, 3), (300, 2), (768, 1)):
+            prompt = [(7 * i * i + n) % 997 for i in range(n)]
+            cache, state = DynamicCache(), State(lean, n + 6)
+            for i in range(0, n, 128):
+                context.target(input_ids=torch.tensor([prompt[i:i + 128]], device="cuda"),
+                               past_key_values=cache, use_cache=True)
+                chunk = lean.begin(state, prompt[i:i + 128])
+                while not lean.advance(chunk, layers):
+                    pass
+            runs.append((n, cache, state))
+        for step in range(6):  # interleaved, so the working cache is swapped every time
+            for n, cache, state in runs:
+                out = context.target(input_ids=torch.tensor([[step + n]], device="cuda"),
+                                     past_key_values=cache, use_cache=True).logits[0, -1]
+                self.assertEqual(lean.decode(state, step + n), out.tolist().index(float(out.max())))
+        for n, cache, state in runs:
+            for i, layer in enumerate(cache.layers):
+                self.assertTrue(torch.equal(state.kv[i, 0], layer.keys), f"keys, prompt {n}, layer {i}")
+                self.assertTrue(torch.equal(state.kv[i, 1], layer.values), f"values, prompt {n}, layer {i}")
+
+    def check_traces(self, variant):
         context = tiny_context("cuda", torch.float16)
         traces = {name: public_fixture(name) for name in ("burst", "pressure")}
         for seed in range(3):
@@ -84,7 +112,16 @@ class GpuFp16Tests(unittest.TestCase):
             traces[f"random pressure {seed}"] = random_fixture(seed, pressure=True)
         for name, fixture in traces.items():
             with self.subTest(name):
-                self.assertEqual(mismatches(context, fixture, make_engine(context, "baseline")), {})
+                self.assertEqual(mismatches(context, fixture, make_engine(context, variant)), {})
+
+    def test_baseline_traces(self):
+        self.check_traces("baseline")
+
+    def test_optimized_traces(self):
+        self.check_traces("optimized")
+
+    def test_ablation_traces(self):
+        self.check_traces("ablation")
 
 
 if __name__ == "__main__":
