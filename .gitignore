@@ -1,0 +1,4 @@
+__pycache__/
+*.pyc
+# Made by benchmark/prepare_inputs.py
+public-inputs.json
