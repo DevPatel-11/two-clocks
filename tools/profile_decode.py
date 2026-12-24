@@ -35,19 +35,17 @@ def main():
                 start += time.perf_counter() - pause
         return (time.perf_counter() - start) / n * 1e6
 
-    print("launch us: replay %.0f  attention+copy %.0f  sdpa only %.0f  views only %.0f" % (
-        cost(stage.pieces[5]), cost(lambda: stage.attend(5, end, None)),
-        cost(lambda: lean.attend(5, stage.query, stage.kv, end, None)),
-        cost(lambda: (stage.kv[5, 0, :, :, :end], stage.kv[5, 1, :, :, :end]))))
+    attend = stage.attend_all(end)
+    print(f"fast attention {lean.fast_attention}, launch us: replay {cost(stage.pieces[5]):.0f}  "
+          f"attention {cost(lambda: attend(5)):.0f}  original attention "
+          f"{cost(lambda: lean.attend(5, torch.zeros(1, 12, 1, 128, dtype=torch.float16, device='cuda'), state.kv, end - 1, None)):.0f}")
     with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as prof:
         lean.decode(state, 5)
     kernels = [e for e in prof.events() if e.device_type == torch.autograd.DeviceType.CUDA]
     print(f"GPU busy {sum(e.device_time for e in kernels) / 1000:.1f} ms over {len(kernels)} events")
     with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as prof:
-        stage.attend(5, end, None)
+        attend(5)
     print("one attention:", [(e.name[:60], round(e.device_time)) for e in prof.events()
                              if e.device_type == torch.autograd.DeviceType.CUDA])
-    print("aten ops:", [e.name for e in prof.events() if e.name.startswith("aten::")])
-
 
 main()

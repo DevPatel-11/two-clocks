@@ -84,6 +84,7 @@ class GpuFp16Tests(unittest.TestCase):
         """KV caches must equal Transformers' bit for bit, whatever the slicing."""
         context = tiny_context("cuda", torch.float16)
         lean, runs = LeanModel(context.target, "cuda"), []
+        self.assertTrue(lean.fast_attention, "fast attention fell back to the slow path")
         for n, layers in ((1, 1), (127, 2), (128, 1), (129, 3), (300, 2), (768, 1)):
             prompt = [(7 * i * i + n) % 997 for i in range(n)]
             cache, state = DynamicCache(), State(lean, n + 6)

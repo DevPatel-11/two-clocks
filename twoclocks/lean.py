@@ -13,6 +13,8 @@ and position. A Stage holds those graphs for one input length: 1 for decode and
 
 A prefill chunk can stop after any layer and resume later.
 """
+import math
+
 import torch
 from transformers.integrations.sdpa_attention import sdpa_attention_forward
 
@@ -56,7 +58,7 @@ class Stage:
         self.query = make(1, model.heads, n, model.head_dim)
         self.out_token = torch.zeros((), dtype=torch.long, device=model.device)
         # Graphs have fixed addresses, so the running request's cache is copied here.
-        self.kv = State(model, MAX_POSITIONS).kv
+        self.allocate_cache()
         self.resident = None
 
         pieces = range(model.layer_count + 1)
@@ -84,15 +86,26 @@ class Stage:
             self.sin.copy_(model.sin.index_select(2, self.positions))
             x = model.embed(self.tokens)
         else:
-            x = model.finish(i - 1, self.residual, self.attended)
+            x = model.finish(i - 1, self.residual, self.attention_output())
         if i == model.layer_count:
             self.out_token.copy_(model.next_token(x))
             return
         q, k, v = model.project(i, x, self.cos, self.sin)
+        self.save(i, q, k, v)
+        self.residual.copy_(x)
+
+    # How this stage keeps its cache and runs attention
+
+    def allocate_cache(self):
+        self.kv = State(self.model, MAX_POSITIONS).kv
+
+    def save(self, i, q, k, v):
         self.kv[i, 0].index_copy_(2, self.positions, k)
         self.kv[i, 1].index_copy_(2, self.positions, v)
         self.query.copy_(q)
-        self.residual.copy_(x)
+
+    def attention_output(self):
+        return self.attended
 
     def load(self, state):
         if self.resident is not state:
@@ -104,8 +117,90 @@ class Stage:
         state.kv[..., start:end, :].copy_(self.kv[..., start:end, :])
         state.length = end
 
+    def attend_all(self, end):
+        """Return attend(i) for one single-token pass over a cache of `end` tokens."""
+        return lambda i: self.attend(i, end, None)
+
     def attend(self, i, end, mask):
         self.attended.copy_(self.model.attend(i, self.query, self.kv, end, mask))
+
+
+class FastDecodeStage(Stage):
+    """Single-token stage with most of attention moved into the graphs.
+
+    For one unmasked token with grouped KV heads, PyTorch uses its "math"
+    attention: cast to FP32, scale, repeat the KV heads, multiply, softmax,
+    multiply, cast back. Only the last two multiplies and the softmax depend on
+    the cache length. The cache here is therefore stored already cast, scaled
+    and repeated, and those three kernels are all that runs outside the graphs.
+    `matches_reference` checks the bits before this stage is used.
+    """
+
+    def __init__(self, model):
+        super().__init__(model, 1)
+
+    def allocate_cache(self):
+        m = self.model
+        make = lambda *shape: torch.zeros(shape, dtype=torch.float32, device=m.device)
+        self.repeats = m.heads // m.kv_heads
+        self.scale = math.sqrt(m.layers[0].self_attn.scaling)  # applied to both q and k
+        self.keys = make(m.layer_count, m.heads, MAX_POSITIONS, m.head_dim)
+        self.values = make(m.layer_count, m.heads, MAX_POSITIONS, m.head_dim)
+        self.wide_query, self.wide_output = make(m.heads, 1, m.head_dim), make(m.heads, 1, m.head_dim)
+        self.new_kv = State(m, 1).kv  # this token's entries, as the request stores them
+
+    def widen(self, x):
+        """[..., kv_heads, n, dim] to FP32 with every head repeated."""
+        return x.float().repeat_interleave(self.repeats, dim=-3)
+
+    def save(self, i, q, k, v):
+        self.new_kv[i, 0].copy_(k)
+        self.new_kv[i, 1].copy_(v)
+        self.keys[i].index_copy_(1, self.positions, self.widen(k[0]) * self.scale)
+        self.values[i].index_copy_(1, self.positions, self.widen(v[0]))
+        self.wide_query.copy_(q[0].float() * self.scale)
+
+    def attention_output(self):
+        return self.wide_output.to(self.model.dtype).view(1, 1, -1)
+
+    def load(self, state):
+        if self.resident is not state:
+            n = state.length
+            self.keys[:, :, :n].copy_(self.widen(state.kv[:, 0, 0, :, :n]) * self.scale)
+            self.values[:, :, :n].copy_(self.widen(state.kv[:, 1, 0, :, :n]))
+            self.resident = state
+
+    def store(self, state, start, end):
+        state.kv[..., start:end, :].copy_(self.new_kv)
+        state.length = end
+
+    def attend_all(self, end):
+        keys = self.keys[:, :, :end].transpose(2, 3).unbind(0)
+        values = self.values[:, :, :end].unbind(0)
+
+        def attend(i):
+            weights = torch.softmax(torch.bmm(self.wide_query, keys[i]), dim=-1)
+            torch.bmm(weights, values[i], out=self.wide_output)
+        return attend
+
+    def matches_reference(self):
+        """Compare with Transformers' attention, bit for bit, on random inputs."""
+        m = self.model
+        noise = torch.Generator(m.device).manual_seed(0)
+        state = State(m, MAX_POSITIONS)
+        state.kv.normal_(generator=noise).mul_(4)
+        for end in (1, 2, 3, 17, 128, 129, 300, 511, MAX_POSITIONS):
+            q = torch.empty(1, m.heads, 1, m.head_dim, dtype=m.dtype, device=m.device).normal_(generator=noise).mul_(4)
+            state.length, self.resident = end, None
+            self.load(state)
+            self.wide_query.copy_(q[0].float() * self.scale)
+            attend = self.attend_all(end)
+            for i in (0, m.layer_count - 1):
+                attend(i)
+                if not torch.equal(self.attention_output(), m.attend(i, q, state.kv, end, None)):
+                    return False
+        self.resident = None
+        return True
 
 
 class LeanModel:
@@ -123,7 +218,11 @@ class LeanModel:
         probe = torch.empty(1, dtype=self.dtype, device=device)
         cos, sin = target.model.rotary_emb(probe, torch.arange(MAX_POSITIONS, device=device)[None])
         self.cos, self.sin = cos[:, None], sin[:, None]
-        self.single, self.full = Stage(self, 1), Stage(self, CHUNK)
+        self.full = Stage(self, CHUNK)
+        self.single = FastDecodeStage(self) if device == "cuda" else None
+        self.fast_attention = self.single is not None and self.single.matches_reference()
+        if not self.fast_attention:
+            self.single = Stage(self, 1)
 
     def forget(self):
         """Drop every reference to request state."""
@@ -222,9 +321,10 @@ class LeanModel:
         stage.load(state)
         stage.tokens.fill_(token)
         stage.positions.fill_(n)
+        attend = stage.attend_all(n + 1)
         for i in range(self.layer_count):
             stage.pieces[i]()
-            stage.attend(i, n + 1, None)
+            attend(i)
         stage.pieces[-1]()
         stage.store(state, n, n + 1)
         return self._read(stage.out_token)
