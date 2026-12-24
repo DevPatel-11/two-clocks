@@ -1,9 +1,13 @@
-"""Deadline scheduler over the lean model.
+"""Deadline scheduler with chunk reuse over the lean model.
 
 Every decoding stream has a deadline: its last commit plus a gap target. While
 all deadlines can still be met, the spare time goes to prefill, a few layers at
 a time. With no prefill left, spare time goes to the stream closest to
 finishing, because that frees a slot for the queue.
+
+A prefill chunk is a pure function of the prompt up to its end. When an earlier
+request in the same replay had the same tokens from the start through that
+chunk, its cache entries are copied instead of computed, which keeps every bit.
 """
 import time
 from collections import deque
@@ -39,6 +43,26 @@ class Costs:
         setattr(self, name, 0.8 * getattr(self, name) + 0.2 * sample)
 
 
+class ChunkCache:
+    """Finished prefill chunks of this replay, keyed by the whole prompt so far."""
+
+    def __init__(self):
+        self.entries = {}  # prompt prefix -> [cache entries, next token or None]
+        self.hits = self.misses = 0
+
+    def lookup(self, prefix, final):
+        entry = self.entries.get(prefix)
+        # A final chunk also needs the token that follows it.
+        if entry is None or (final and entry[1] is None):
+            self.misses += 1
+            return None
+        self.hits += 1
+        return entry
+
+    def add(self, prefix, saved, token):
+        self.entries[prefix] = [saved, token]
+
+
 class Request:
     def __init__(self, request):
         self.id = request["request_id"]
@@ -58,6 +82,7 @@ class Engine:
         self.max_active = context.max_active
         self.queue, self.active = deque(), []
         self.costs = Costs()
+        self.chunks = ChunkCache()
 
     @torch.inference_mode()
     def step(self, arrivals, emit):
@@ -95,18 +120,37 @@ class Engine:
         now = _now_ms()
         return min(r.committed_at + target - now - (i + 1) * decode for i, r in enumerate(streams))
 
+    def reuse(self, request, emit):
+        """Copy every chunk an earlier request already computed."""
+        while not request.decoding:
+            end = min(request.state.length + CHUNK, len(request.prompt))
+            final = end == len(request.prompt)
+            entry = self.chunks.lookup(tuple(request.prompt[:end]), final)
+            if entry is None:
+                return
+            self.model.restore(request.state, entry[0])
+            if final:
+                self.commit(request, entry[1], emit)
+
     def prefill(self, request, layers, emit):
-        start = _now_ms()
         if request.chunk is None:
-            at = request.state.length
-            request.chunk = self.model.begin(request.state, request.prompt[at:at + CHUNK],
-                                             final=at + CHUNK >= len(request.prompt))
+            self.reuse(request, emit)
+            if request.decoding:
+                return
+        start = _now_ms()
+        at = request.state.length
+        end = min(at + CHUNK, len(request.prompt))
+        final = end == len(request.prompt)
+        if request.chunk is None:
+            request.chunk = self.model.begin(request.state, request.prompt[at:end], final)
         before = request.chunk.layer
         done = self.model.advance(request.chunk, layers)
         ran = request.chunk.layer - before
         if done:
-            if request.state.length == len(request.prompt):
-                self.commit(request, self.model.first_token(request.chunk), emit)
+            token = self.model.first_token(request.chunk) if final else None
+            if final:
+                self.commit(request, token, emit)
+            self.chunks.add(tuple(request.prompt[:end]), self.model.snapshot(request.state, at, end), token)
             request.chunk = None
         self.model.wait()
         self.costs.update("layer_ms", (_now_ms() - start) / ran)
@@ -124,7 +168,7 @@ class Engine:
 
 
 class BaselineOrderEngine(Engine):
-    """Ablation: the same model code, with the baseline's fixed order instead."""
+    """Ablation: same model code and chunk reuse, with the baseline's fixed order."""
 
     def schedule(self, emit):
         streams = [r for r in self.active if r.decoding]

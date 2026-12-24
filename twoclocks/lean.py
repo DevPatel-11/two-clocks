@@ -309,6 +309,17 @@ class LeanModel:
     def first_token(self, chunk):
         return self._read(self.full.out_token if chunk.hidden is None else self.next_token(chunk.hidden))
 
+    def snapshot(self, state, start, end):
+        return state.kv[..., start:end, :].clone()
+
+    def restore(self, state, saved):
+        """Append saved cache entries that directly follow what `state` holds."""
+        end = state.length + saved.shape[-2]
+        state.kv[..., state.length:end, :].copy_(saved)
+        state.length = end
+        if self.full.resident is state:
+            self.full.resident = None  # its working copy lacks the new entries
+
     def wait(self):
         if self.device == "cuda":
             torch.cuda.synchronize()

@@ -55,6 +55,12 @@ class FakeModel:
         clock.now += self.costs.decode
         return 0
 
+    def snapshot(self, state, start, end):
+        return end - start
+
+    def restore(self, state, saved):
+        state.length += saved
+
     def wait(self):
         pass
 

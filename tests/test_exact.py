@@ -1,4 +1,5 @@
 """Every committed token must match the oracle, and the oracle must be right."""
+import random
 import unittest
 
 import torch
@@ -122,6 +123,23 @@ class GpuFp16Tests(unittest.TestCase):
 
     def test_public_pressure(self):
         self.check([public_fixture("pressure")])
+
+    def test_chunk_reuse_is_exact(self):
+        context = tiny_context("cuda", torch.float16)
+        rng = random.Random(3)
+        base = [rng.randrange(997) for _ in range(768)]
+        near = base[:300] + [(base[300] + 1) % 997] + base[301:]
+        prompts = [base, base, base[:256], base[:256], base[:384], base[:300], base[:300], near, base[:128], base[:1]]
+        fixture = [dict(request_id=f"r{i}", arrival_ms=5 * i, prompt_ids=p, output_tokens=6)
+                   for i, p in enumerate(prompts)]
+        expected = expected_tokens(context, fixture)
+        for variant in ("optimized", "ablation"):
+            engine = make_engine(context, variant)
+            self.assertEqual(mismatches(expected, fixture, engine), {})
+            # Chunks computed: 6 for base, 3 final-token repeats (256, 384, 128),
+            # 1 short tail (300), 4 after the changed token, 1 for the single token.
+            self.assertEqual(engine.chunks.misses, 15)
+            self.assertGreater(engine.chunks.hits, 15)
 
     def test_random_burst(self):
         self.check([random_fixture(seed) for seed in range(2)])
