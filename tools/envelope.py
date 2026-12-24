@@ -19,6 +19,7 @@ from twoclocks.metrics import latency_points
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--seeds", type=int, nargs="+", default=[10, 11, 12, 13])
 parser.add_argument("--trials", type=int, default=1)
+parser.add_argument("--no-sharing", action="store_true", help="give every prompt unrelated tokens")
 args = parser.parse_args()
 
 target = Qwen2ForCausalLM.from_pretrained(TARGET, revision=TARGET_REVISION, dtype=torch.float16,
@@ -27,7 +28,7 @@ context = SimpleNamespace(target=target, device="cuda", eos_id=target.config.eos
 totals = {"burst": [], "pressure": []}
 for seed in args.seeds:
     for family in totals:
-        fixture = random_fixture(seed, pressure=family == "pressure")
+        fixture = random_fixture(seed, pressure=family == "pressure", sharing=not args.no_sharing)
         _, summary = run_practice(context, {family: fixture}, ["baseline", "optimized"], args.trials)
         base, ours = summary[family]["baseline"], summary[family]["optimized"]
         points, speedup = latency_points(base, ours)

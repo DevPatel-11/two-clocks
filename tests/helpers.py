@@ -33,8 +33,8 @@ def public_fixture(name, seed=0):
                  output_tokens=r["output_tokens"]) for r in rows]
 
 
-def random_fixture(seed, pressure=False):
-    """A trace drawn from the official envelope, including shared prefixes."""
+def random_fixture(seed, pressure=False, sharing=True):
+    """A trace drawn from the official envelope, with or without shared prefixes."""
     rng = random.Random(seed)
     shared = [rng.randrange(VOCAB) for _ in range(768)]
     edges = [1, 2, 127, 128, 129, 255, 256, 257, 767, 768]
@@ -43,6 +43,8 @@ def random_fixture(seed, pressure=False):
         steady = pressure and i < 4
         length = rng.choice(edges) if rng.random() < 0.5 else rng.randint(1, 768)
         keep = rng.choice([0, length // 2, length])
+        if not sharing:
+            keep = 0
         prompt = shared[:keep] + [rng.randrange(VOCAB) for _ in range(length - keep)]
         first_delayed = pressure and i == 4
         rows.append(dict(request_id=f"r{i}", steady=steady, prompt_ids=prompt,
