@@ -110,6 +110,27 @@ class GpuFp16Tests(unittest.TestCase):
                 self.assertTrue(torch.equal(state.kv[i, 0], layer.keys), f"keys, prompt {n}, layer {i}")
                 self.assertTrue(torch.equal(state.kv[i, 1], layer.values), f"values, prompt {n}, layer {i}")
 
+    @torch.inference_mode()
+    def test_every_chunk_length_keeps_the_same_bits(self):
+        """Each length has its own graphs, and they share buffers."""
+        context = tiny_context("cuda", torch.float16)
+        lean = LeanModel(context.target, "cuda")
+        for start in (0, 128, 640):
+            prompt = [(11 * i * i + start) % 997 for i in range(start + 128)]
+            for n in random.Random(start).sample(range(1, 129), 128):
+                cache, state = DynamicCache(), State(lean, start + n)
+                for i in range(0, start + n, 128):
+                    piece = prompt[i:min(i + 128, start + n)]
+                    out = context.target(input_ids=torch.tensor([piece], device="cuda"), past_key_values=cache,
+                                         use_cache=True, logits_to_keep=1).logits[0, -1]
+                    chunk = lean.begin(state, piece, final=i + 128 >= start + n)
+                    while not lean.advance(chunk, 1):
+                        pass
+                self.assertEqual(lean.first_token(chunk), out.tolist().index(float(out.max())), f"{n} after {start}")
+                for i, layer in enumerate(cache.layers):
+                    self.assertTrue(torch.equal(state.kv[i, 0], layer.keys), f"keys, {n} after {start}")
+                    self.assertTrue(torch.equal(state.kv[i, 1], layer.values), f"values, {n} after {start}")
+
     def check(self, fixtures):
         context = tiny_context("cuda", torch.float16)
         for fixture in fixtures:

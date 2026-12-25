@@ -14,6 +14,7 @@ chunk to 128 would need fewer stages, but other shapes can give other bits.
 
 A prefill chunk can stop after any layer and resume later.
 """
+import gc
 import math
 
 import torch
@@ -82,8 +83,8 @@ class Stage:
         self.pieces = []
         for i in pieces:
             graph = torch.cuda.CUDAGraph()
-            # torch.cuda.graph() would also collect garbage and empty the memory
-            # cache before every capture, which takes most of the build time.
+            # torch.cuda.graph() would also collect garbage before every capture,
+            # which takes most of the build time. LeanModel does it once instead.
             with torch.cuda.stream(model.capture_stream):
                 graph.capture_begin(pool=self.pool)
                 self._piece(i)
@@ -234,9 +235,21 @@ class LeanModel:
         cos, sin = target.model.rotary_emb(probe, torch.arange(MAX_POSITIONS, device=device)[None])
         self.cos, self.sin = cos[:, None], sin[:, None]
         self.capture_stream = torch.cuda.Stream() if device == "cuda" else None
+        # Freeing an old CUDA object during a capture is an error, so clean up
+        # first and keep the garbage collector off until every graph is built.
+        gc.collect()
+        collecting = gc.isenabled()
+        gc.disable()
+        try:
+            self.build_stages()
+        finally:
+            if collecting:
+                gc.enable()
+
+    def build_stages(self):
         self.full = Stage(self, CHUNK)
         self.stages = [Stage(self, n, self.full) for n in range(1, CHUNK)] + [self.full]  # by length - 1
-        self.single = FastDecodeStage(self) if device == "cuda" else None
+        self.single = FastDecodeStage(self) if self.device == "cuda" else None
         self.fast_attention = self.single is not None and self.single.matches_reference()
         if not self.fast_attention:
             self.single = Stage(self, 1)
