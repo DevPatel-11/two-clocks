@@ -28,7 +28,7 @@ Public workloads on a Colab T4, median of three trials. Every token matches the 
 
 The speedup varies between Colab sessions. An earlier one gave 2.05x and 2.16x: there the baseline was slower on both workloads, and our Burst time was 2% lower.
 
-Every prefill chunk length has its own graphs. All public prompts are multiples of 128 tokens, so this does not show above. On random traces with other lengths it cut Burst p95 time to first token by 4 to 13% (`results/short-chunks.txt`). It takes about 12 s to set up and about 2.5 GiB more GPU memory than PyTorch's peak counter shows.
+Every prefill chunk length has its own graphs. All public prompts are multiples of 128 tokens, so this does not show above. On random traces with other lengths it cut Burst p95 time to first token by 4 to 13% (`results/short-chunks.txt`). Setup takes about 12 s and about 2.5 GiB of GPU memory in total, most of which PyTorch's peak counter does not show.
 
 ## Run on a Colab T4
 
