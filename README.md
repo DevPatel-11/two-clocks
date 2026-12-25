@@ -36,6 +36,7 @@ Other tools:
 
 | Command | Use |
 | --- | --- |
+| `python tools/canary.py` | The organizers' official four-token test case, for every variant |
 | `python tools/trace.py` | Every scheduling decision with timestamps and counters. The default is a small trace like the live check |
 | `python tools/probe.py` | Cost of each pass, and whether caches are bit-identical |
 | `python tools/profile_decode.py` | GPU kernels inside one decode |
