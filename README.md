@@ -32,9 +32,17 @@ Every prefill chunk length has its own graphs. All public prompts are multiples 
 
 ## Run on a Colab T4
 
-Open `colab.ipynb` in Colab, select a T4 GPU, upload `two-clocks.zip` to `/content`, and run every cell.
+Open `colab.ipynb` in Colab, select a T4 GPU and run every cell. It clones this repository, so there is nothing to upload.
 
-Once the environment is set up, this one command reproduces `results/practice.json`:
+Or run the same steps yourself on a T4 runtime. To test one exact commit, run `git checkout <sha>` after the `cd`.
+
+```bash
+git clone https://github.com/DevPatel-11/two-clocks.git
+cd two-clocks
+python benchmark/setup_t4.py
+```
+
+After that, this one command reproduces `results/practice.json`:
 
 ```bash
 python benchmark/prepare_inputs.py --out public-inputs.json && python practice.py
