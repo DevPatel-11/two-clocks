@@ -92,6 +92,8 @@ class Engine:
             # The last token is never fed back, so it needs no cache slot.
             request.state = State(self.model, len(request.prompt) + request.remaining - 1)
             self.active.append(request)
+        if not self.active:
+            return
         self.schedule(emit)
         self.active = [r for r in self.active if r.remaining]
 

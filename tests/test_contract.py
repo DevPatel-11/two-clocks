@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import torch
 
-from tests.helpers import ROOT
+from tests.helpers import ROOT, tiny_context
 from submission import make_engine
 from twoclocks.driver import ContractViolation, ReplayTimeout, replay
 from twoclocks.greedy import lowest_argmax
@@ -59,6 +59,12 @@ class Tests(unittest.TestCase):
                                   eos_id=fixture["eos_id"], max_active=8)
         out = replay(make_engine(context, "baseline"), [fixture["request"]])
         self.assertEqual(out["token_ids"]["adapter-canary"], fixture["expected_token_ids"])
+
+    def test_idle_step_does_nothing(self):
+        context = tiny_context("cpu", torch.float32)
+        for variant in ("baseline", "optimized", "ablation"):
+            with self.subTest(variant):
+                make_engine(context, variant).step([], lambda *a: self.fail("emitted while idle"))
 
     def test_lowest_id_wins_ties(self):
         for device in ["cpu"] + ["cuda"] * torch.cuda.is_available():
