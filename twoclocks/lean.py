@@ -82,9 +82,16 @@ class Stage:
         self.pieces = []
         for i in pieces:
             graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, pool=self.pool):
+            # torch.cuda.graph() would also collect garbage and empty the memory
+            # cache before every capture, which takes most of the build time.
+            with torch.cuda.stream(model.capture_stream):
+                graph.capture_begin(pool=self.pool)
                 self._piece(i)
+                graph.capture_end()
             self.pieces.append(graph.replay)
+        for replay in self.pieces:
+            replay()  # the first launch of a graph is slower
+        torch.cuda.synchronize()
 
     def _piece(self, i):
         """Everything after attention i-1 and before attention i."""
@@ -226,6 +233,7 @@ class LeanModel:
         probe = torch.empty(1, dtype=self.dtype, device=device)
         cos, sin = target.model.rotary_emb(probe, torch.arange(MAX_POSITIONS, device=device)[None])
         self.cos, self.sin = cos[:, None], sin[:, None]
+        self.capture_stream = torch.cuda.Stream() if device == "cuda" else None
         self.full = Stage(self, CHUNK)
         self.stages = [Stage(self, n, self.full) for n in range(1, CHUNK)] + [self.full]  # by length - 1
         self.single = FastDecodeStage(self) if device == "cuda" else None
