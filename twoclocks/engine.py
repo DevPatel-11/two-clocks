@@ -3,7 +3,8 @@
 Every decoding stream has a deadline: its last commit plus a gap target. While
 all deadlines can still be met, the spare time goes to prefill, a few layers at
 a time. With no prefill left, spare time goes to the stream closest to
-finishing, because that frees a slot for the queue.
+finishing, because that frees a slot for the queue. Queued requests with short
+outputs are admitted a little early for the same reason.
 
 A prefill chunk is a pure function of the prompt up to its end. When an earlier
 request in the same replay had the same tokens from the start through that
@@ -20,6 +21,9 @@ GAP_TARGET_MS = 100.0
 # With many streams the target is out of reach. Then allow this multiple of the
 # time one decode of every stream takes, so prefill always keeps a share.
 OVERLOAD = 1.2
+# Each output token counts like this much later arrival when picking from the
+# queue. Budgets are at most 64, so nobody is passed by more than 630 ms of arrivals.
+TOKEN_WAIT_MS = 10.0
 
 _models = {}
 
@@ -68,6 +72,7 @@ class Request:
         self.id = request["request_id"]
         self.prompt = request["prompt_ids"]
         self.remaining = request["output_tokens"]
+        self.arrival_ms = request["arrival_ms"]
         self.state = self.chunk = self.last = None
         self.committed_at = 0.0
 
@@ -88,7 +93,7 @@ class Engine:
     def step(self, arrivals, emit):
         self.queue.extend(Request(r) for r in arrivals)
         while self.queue and len(self.active) < self.max_active:
-            request = self.queue.popleft()
+            request = self.next_queued()
             # The last token is never fed back, so it needs no cache slot.
             request.state = State(self.model, len(request.prompt) + request.remaining - 1)
             self.active.append(request)
@@ -96,6 +101,11 @@ class Engine:
             return
         self.schedule(emit)
         self.active = [r for r in self.active if r.remaining]
+
+    def next_queued(self):
+        request = min(self.queue, key=lambda r: r.arrival_ms + TOKEN_WAIT_MS * r.remaining)
+        self.queue.remove(request)
+        return request
 
     def schedule(self, emit):
         streams = sorted((r for r in self.active if r.decoding), key=lambda r: r.committed_at)
@@ -171,6 +181,9 @@ class Engine:
 
 class BaselineOrderEngine(Engine):
     """Ablation: same model code and chunk reuse, with the baseline's fixed order."""
+
+    def next_queued(self):
+        return self.queue.popleft()
 
     def schedule(self, emit):
         streams = [r for r in self.active if r.decoding]

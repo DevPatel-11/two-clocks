@@ -58,20 +58,25 @@ def run_practice(context, inputs, variants, trials=3):
     return workloads, summary
 
 
+def load_context():
+    """The same target and context the judge provides."""
+    target = transformers.Qwen2ForCausalLM.from_pretrained(
+        TARGET, revision=TARGET_REVISION, dtype=torch.float16, attn_implementation="sdpa").to("cuda").eval()
+    return SimpleNamespace(target=target, device="cuda", eos_id=target.config.eos_token_id, max_active=8)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--inputs", type=Path, default=Path("public-inputs.json"))
     parser.add_argument("--out", type=Path, default=Path("results/practice.json"))
-    parser.add_argument("--variants", nargs="+", default=["baseline"])
+    parser.add_argument("--variants", nargs="+", default=["baseline", "optimized", "ablation"])
     parser.add_argument("--trials", type=int, default=3)
     args = parser.parse_args()
 
     gpu = torch.cuda.get_device_name(0)
     if gpu.split()[-1] != "T4":
         print(f"WARNING: running on {gpu}. Submitted measurements must come from a Colab T4.")
-    target = transformers.Qwen2ForCausalLM.from_pretrained(
-        TARGET, revision=TARGET_REVISION, dtype=torch.float16, attn_implementation="sdpa").to("cuda").eval()
-    context = SimpleNamespace(target=target, device="cuda", eos_id=target.config.eos_token_id, max_active=8)
+    context = load_context()
 
     inputs = json.loads(args.inputs.read_text(encoding="utf-8"))
     workloads, summary = run_practice(context, inputs, args.variants, args.trials)
