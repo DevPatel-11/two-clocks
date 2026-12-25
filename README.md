@@ -14,6 +14,18 @@ Requests are never batched together. On a T4, batched decodes never matched the 
 | `ablation` | Ours | Fixed, same as the baseline |
 | `optimized` | Ours | Deadline scheduler and short-first admission |
 
+## Results
+
+Public workloads on a Colab T4, median of three trials. Every token matches the reference. The raw trials are in `results/practice.json`.
+
+| | `baseline` | `ablation` | `optimized` | Speedup |
+| --- | --- | --- | --- | --- |
+| Burst p95 time to first token | 8,020 ms | 4,319 ms | 3,921 ms | 2.05x |
+| Pressure p95 worst gap | 389 ms | 187 ms | 180 ms | 2.16x |
+| Pressure p95 time to first token | 11,750 ms | 6,956 ms | 6,890 ms | |
+| Burst makespan | 11,212 ms | 6,527 ms | 6,458 ms | |
+| Pressure makespan | 13,104 ms | 8,053 ms | 8,012 ms | |
+
 ## Run on a Colab T4
 
 Open `colab.ipynb` in Colab, select a T4 GPU, upload `two-clocks.zip` to `/content`, and run every cell.
