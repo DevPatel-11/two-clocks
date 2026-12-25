@@ -1,0 +1,15 @@
+# Output of `python tools/choices.py` on a Colab T4, 25 December 2026
+batch of 2: 0 of 256 decodes bit-identical, 0 chose another token
+batch of 4: 0 of 256 decodes bit-identical, 0 chose another token
+batch of 8: 0 of 256 decodes bit-identical, 0 chose another token
+burst with reuse: chunks copied 6, {'exact_fraction': 1.0, 'makespan_ms': 6383.4, 'p95_ttft_ms': 3861.1}
+burst no reuse: chunks copied 0, {'exact_fraction': 1.0, 'makespan_ms': 6638.2, 'p95_ttft_ms': 4558.7}
+pressure with reuse: chunks copied 4, {'exact_fraction': 1.0, 'makespan_ms': 8055.8, 'p95_ttft_ms': 6947.6, 'p95_worst_gap_ms': 181.7}
+pressure no reuse: chunks copied 0, {'exact_fraction': 1.0, 'makespan_ms': 8257.6, 'p95_ttft_ms': 7058.9, 'p95_worst_gap_ms': 182.8}
+
+# Output of `python tools/probe.py`, same machine
+{"gpu": "Tesla T4", "build_s": 0.6, "fast_attention": true, "wrong_tokens": 0, "caches_bit_identical": 8, "hf_decode": {"launch_ms": 38.78, "total_ms": 40.98}, "hf_chunk_128": {"launch_ms": 37.06, "total_ms": 39.44}, "decode": {"launch_ms": 19.29, "total_ms": 19.34}, "chunk_32_after_384": {"launch_ms": 42.83, "total_ms": 43.1}, "chunk_100_after_384": {"launch_ms": 47.6, "total_ms": 48.2}, "chunk_128_after_0": {"launch_ms": 11.62, "total_ms": 30.12}, "chunk_128_after_384": {"launch_ms": 5.5, "total_ms": 28.75}, "chunk_128_after_640": {"launch_ms": 5.31, "total_ms": 30.12}, "peak_mib": 3783}
+
+# Counters from `python tools/trace.py`, same machine, optimized variant
+burst: {'admitted ahead of an earlier arrival': 0, 'prefill pauses': 39, 'decodes': 276, 'decodes out of turn, to finish a stream': 19, 'prefill chunks computed': 24, 'prefill chunks copied': 6}
+pressure: {'admitted ahead of an earlier arrival': 0, 'prefill pauses': 105, 'decodes': 308, 'decodes out of turn, to finish a stream': 0, 'prefill chunks computed': 48, 'prefill chunks copied': 4}

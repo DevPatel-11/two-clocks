@@ -6,7 +6,7 @@ An exact-output serving engine for Qwen2.5-1.5B on one T4. It has three parts:
 2. **Deadline scheduling.** Each stream has a deadline for its next token. Spare time goes to prefill, which can pause between layers, or to the stream closest to finishing. Queued requests with short outputs are admitted a little early, because they free a slot sooner.
 3. **Chunk reuse.** A prefill chunk is copied when an earlier request in the same replay had the same tokens up to that point.
 
-Requests are never batched together. On a T4, batched decodes never matched the reference bits, and one wrong token loses a trace's latency points.
+Requests are never batched together. On a T4, none of 768 batched decodes matched the reference bits. None of them chose a different token either, but one wrong token would lose a trace's latency points, so we did not take that risk.
 
 | Variant | Model passes and chunk reuse | Order of work |
 | --- | --- | --- |
@@ -50,6 +50,7 @@ Other tools:
 | --- | --- |
 | `python tools/canary.py` | The organizers' official four-token test case, for every variant |
 | `python tools/trace.py` | Every scheduling decision with timestamps and counters. The default is a small trace like the live check |
+| `python tools/choices.py` | Measures chunk reuse, and what batching does to the bits. Saved output: `results/design-choices.txt` |
 | `python tools/probe.py` | Cost of each pass, and whether caches are bit-identical |
 | `python tools/profile_decode.py` | GPU kernels inside one decode |
 | `python tools/envelope.py` | Scores random traces drawn from the official limits |
