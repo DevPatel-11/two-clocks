@@ -20,11 +20,15 @@ Public workloads on a Colab T4, median of three trials. Every token matches the 
 
 | | `baseline` | `ablation` | `optimized` | Speedup |
 | --- | --- | --- | --- | --- |
-| Burst p95 time to first token | 8,020 ms | 4,319 ms | 3,921 ms | 2.05x |
-| Pressure p95 worst gap | 389 ms | 187 ms | 180 ms | 2.16x |
-| Pressure p95 time to first token | 11,750 ms | 6,956 ms | 6,890 ms | |
-| Burst makespan | 11,212 ms | 6,527 ms | 6,458 ms | |
-| Pressure makespan | 13,104 ms | 8,053 ms | 8,012 ms | |
+| Burst p95 time to first token | 7,910 ms | 4,309 ms | 3,990 ms | 1.98x |
+| Pressure p95 worst gap | 362 ms | 187 ms | 181 ms | 2.00x |
+| Pressure p95 time to first token | 11,987 ms | 6,961 ms | 6,897 ms | |
+| Burst makespan | 11,172 ms | 6,508 ms | 6,525 ms | |
+| Pressure makespan | 13,317 ms | 8,059 ms | 8,042 ms | |
+
+The speedup varies between runs, mostly because the baseline does. An earlier run gave 2.05x and 2.16x.
+
+Every prefill chunk length has its own graphs. All public prompts are multiples of 128 tokens, so this does not show above. On random traces with other lengths it cut Burst p95 time to first token by 4 to 13% (`results/short-chunks.txt`). It takes about 12 s to set up and about 2.5 GiB more GPU memory than PyTorch's peak counter shows.
 
 ## Run on a Colab T4
 
@@ -51,6 +55,7 @@ Other tools:
 | `python tools/canary.py` | The organizers' official four-token test case, for every variant |
 | `python tools/trace.py` | Every scheduling decision with timestamps and counters. The default is a small trace like the live check |
 | `python tools/choices.py` | Measures chunk reuse, and what batching does to the bits. Saved output: `results/design-choices.txt` |
+| `python tools/version_times.py` | Times two versions of the engine on the same random traces |
 | `python tools/probe.py` | Cost of each pass, and whether caches are bit-identical |
 | `python tools/profile_decode.py` | GPU kernels inside one decode |
 | `python tools/envelope.py` | Scores random traces drawn from the official limits |
