@@ -6,6 +6,7 @@ import torch
 
 from tests.helpers import tiny_context
 from submission import make_engine
+from twoclocks.engine import Request
 
 
 class Tests(unittest.TestCase):
@@ -47,6 +48,15 @@ class Tests(unittest.TestCase):
         _, _, engine = self.trace(requests, 1)
         self.assertEqual([r.id for r in engine.active], [str(i) for i in range(8)])
         self.assertEqual([r["request_id"] for r in engine.queue], ["8", "9"])
+
+    def test_optimized_admits_short_outputs_first_within_a_bound(self):
+        engine = make_engine(tiny_context(dtype=torch.float32), "optimized")
+        ablation = make_engine(tiny_context(dtype=torch.float32), "ablation")
+        rows = [("long", 0, 64), ("short", 100, 1), ("tie", 100, 1), ("late", 631, 1)]
+        for e in (engine, ablation):
+            e.queue.extend(Request(dict(request_id=r, arrival_ms=at, prompt_ids=[1], output_tokens=n)) for r, at, n in rows)
+        self.assertEqual([engine.next_queued().id for _ in rows], ["short", "tie", "long", "late"])
+        self.assertEqual([ablation.next_queued().id for _ in rows], [r[0] for r in rows])
 
 
 if __name__ == "__main__":

@@ -40,19 +40,16 @@ def traced(base):
             start, before = engine._now_ms(), self.chunks.hits
             super().reuse(request, emit)
             if self.chunks.hits > before:
-                self.counts["prefill chunks copied"] += self.chunks.hits - before
                 self.note(start, "copy", request, f"{self.chunks.hits - before} chunks")
 
         def prefill(self, request, layers, emit):
-            start, resumed = engine._now_ms(), request.chunk is not None
+            start, resumed, misses = engine._now_ms(), request.chunk is not None, self.chunks.misses
             super().prefill(request, layers, emit)
+            if not resumed and self.chunks.misses == misses:
+                return  # every chunk was copied
             paused = request.chunk is not None
-            self.counts["prefill chunks computed"] += not paused and not (request.decoding and request.chunk is None and self.copied(start))
             self.counts["prefill pauses"] += paused
             self.note(start, "prefill", request, f"{'resumed ' * resumed}{'paused at layer %d' % request.chunk.layer if paused else 'chunk done'}")
-
-        def copied(self, start):
-            return bool(self.events) and self.events[-1][2] == "copy" and self.events[-1][0] >= start
 
         def decode(self, request, emit):
             start = engine._now_ms()
@@ -97,6 +94,7 @@ def main():
         print(f"\n== {name}, {args.variant}")
         for start, end, what, rid, detail in eng.events[:args.events]:
             print(f"{start - zero:8.1f} ms  +{end - start:5.1f}  {what:7} {rid:4} {detail}")
+        eng.counts.update({"prefill chunks computed": eng.chunks.misses, "prefill chunks copied": eng.chunks.hits})
         print("counters:", dict(eng.counts))
         for rid, times in trial["commit_ms"].items():
             gaps = [b - a for a, b in zip(times, times[1:])]
