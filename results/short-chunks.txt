@@ -1,0 +1,27 @@
+# Short last chunks before and after giving every length its own CUDA graphs
+# Colab T4, 25 December 2026
+
+## tools/probe.py, total ms for one chunk after 384 cached tokens
+            before  after
+32 tokens     43.1   21.1
+100 tokens    48.2   25.9
+128 tokens    28.8   27.0
+After: 256 of 256 last chunks (lengths 1-128, two positions) bit-identical to Transformers.
+Building all graphs: 11.5 s and 2516 MiB of GPU memory, most of it held by the driver
+and therefore not counted by torch.cuda.max_memory_allocated().
+
+## tools/version_times.py, optimized engine, average of two alternating runs of two trials
+                          before    after   change
+seed 40 burst p95 TTFT    6354.4   6104.2    -3.9%
+seed 41 burst p95 TTFT    3960.4   3458.0   -12.7%
+seed 42 burst p95 TTFT    3704.0   3557.8    -3.9%
+seed 40 pressure p95 TTFT 6111.8   5871.6    -3.9%
+seed 41 pressure p95 TTFT 5870.7   5369.6    -8.5%
+seed 42 pressure p95 TTFT 8464.5   8314.3    -1.8%
+seed 40 pressure p95 gap   191.6    194.3    +1.4%
+seed 41 pressure p95 gap   189.5    187.8    -0.9%
+seed 42 pressure p95 gap   203.7    207.2    +1.7%
+
+## tools/envelope.py --no-sharing --spread 5000 --seeds 40 41 42, one trial, all exact
+before: burst 17.43 20.00 20.00, pressure 20.00 20.00 20.00
+after:  burst 18.11 20.00 19.90, pressure 20.00 20.00 19.47

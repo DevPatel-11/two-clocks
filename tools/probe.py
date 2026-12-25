@@ -53,10 +53,11 @@ def main():
     parser.add_argument("--inputs", type=Path, default=Path("public-inputs.json"))
     args = parser.parse_args()
     target = load(args.random)
-    begin = time.perf_counter()
+    in_use = lambda: (torch.cuda.mem_get_info()[1] - torch.cuda.mem_get_info()[0]) / 2**20
+    begin, before = time.perf_counter(), in_use()
     lean = LeanModel(target, "cuda")
     torch.cuda.synchronize()
-    build_s = time.perf_counter() - begin
+    build_s, build_mib = time.perf_counter() - begin, in_use() - before
     if args.random:
         g = torch.Generator().manual_seed(1)
         prompts = [torch.randint(0, 151000, (n,), generator=g).tolist() for n in (128, 200, 512, 300, 129, 768, 77, 256)]
@@ -86,7 +87,7 @@ def main():
                 pass
         return state, lean.first_token(chunk)
 
-    report = {"gpu": torch.cuda.get_device_name(0), "build_s": round(build_s, 1),
+    report = {"gpu": torch.cuda.get_device_name(0), "build_s": round(build_s, 1), "build_gpu_mib": round(build_mib),
               "fast_attention": lean.fast_attention}
     states, wrong = [], 0
     for p, cache, want in zip(prompts, ref_caches, ref_tokens):
@@ -119,6 +120,27 @@ def main():
             state.length = start
             lean.advance(lean.begin(state, ids[:n], final), 99)
         return run
+
+    # Every length a last chunk can have: same first token and same cache bits.
+    text, same, first_use = (prompts[2] * 2)[:768], 0, []
+    for n in range(1, 129):
+        for start in (0, 256):
+            cache, state_n = DynamicCache(), State(lean, start + n)
+            for i in range(0, start + n, 128):
+                piece = text[i:min(i + 128, start + n)]
+                out = target(input_ids=torch.tensor([piece], device="cuda"), past_key_values=cache,
+                             use_cache=True, logits_to_keep=1).logits[0, -1]
+                torch.cuda.synchronize()
+                t = time.perf_counter()
+                piece_chunk = lean.begin(state_n, piece, i + 128 >= start + n)
+                lean.advance(piece_chunk, 99)
+                lean.wait()
+            first_use.append(1000 * (time.perf_counter() - t))
+            same += lean.first_token(piece_chunk) == lowest_argmax(out) and all(
+                torch.equal(state_n.kv[i, 0], c.keys) and torch.equal(state_n.kv[i, 1], c.values)
+                for i, c in enumerate(cache.layers))
+    report["last_chunks_bit_identical"] = f"{same} of {len(first_use)}"
+    report["last_chunk_ms_median_max"] = [round(statistics.median(first_use), 1), round(max(first_use), 1)]
 
     report["hf_decode"] = timed(hf(1, 400))
     report["hf_chunk_128"] = timed(hf(128, 128), 6)
