@@ -8,8 +8,9 @@ wrapper's arguments decide which kernel PyTorch picks.
 Launching about a thousand small kernels from Python takes longer than running
 them. Only attention depends on the cache length, so everything between two
 attention calls is captured once as a CUDA graph and replayed for every request
-and position. A Stage holds those graphs for one input length: 1 for decode and
-128 for full prefill chunks. Shorter last chunks run without graphs.
+and position. A Stage holds those graphs for one input length: one stage for
+decode, and one for every prefill chunk length from 1 to 128. Padding a short
+chunk to 128 would need fewer stages, but other shapes can give other bits.
 
 A prefill chunk can stop after any layer and resume later.
 """
@@ -39,23 +40,30 @@ class State:
 class Chunk:
     """One prefill chunk in flight. `layer` is the next layer to run."""
 
-    def __init__(self, state, n, final, mask, hidden):
-        self.state, self.final, self.mask, self.hidden = state, final, mask, hidden
+    def __init__(self, state, n, final, mask, stage):
+        self.state, self.final, self.mask, self.stage = state, final, mask, stage
         self.start, self.end = state.length, state.length + n
         self.layer = 0
 
 
 class Stage:
-    """Fixed buffers and graphs for forwards of exactly n tokens."""
+    """Fixed buffers and graphs for forwards of exactly n tokens.
 
-    def __init__(self, model, n):
-        self.model, self.n = model, n
+    `home` is a stage for more tokens whose large buffers and graph memory are
+    used here too. Only one chunk may then be in flight across all of them.
+    """
+
+    def __init__(self, model, n, home=None):
+        self.model, self.n, self.home = model, n, home or self
         make = lambda *shape: torch.zeros(shape, dtype=model.dtype, device=model.device)
         self.tokens = torch.zeros(1, n, dtype=torch.long, device=model.device)
         self.positions = torch.zeros(n, dtype=torch.long, device=model.device)
         self.cos, self.sin = make(1, 1, n, model.head_dim), make(1, 1, n, model.head_dim)
-        self.residual, self.attended = make(1, n, model.hidden), make(1, n, model.hidden)
-        self.query = make(1, model.heads, n, model.head_dim)
+        # The start of a larger buffer, laid out like a new tensor of this shape.
+        big = lambda name, *shape: (getattr(home, name).view(-1)[:math.prod(shape)].view(shape) if home
+                                    else make(*shape))
+        self.residual, self.attended = (big(name, 1, n, model.hidden) for name in ("residual", "attended"))
+        self.query = big("query", 1, model.heads, n, model.head_dim)
         self.out_token = torch.zeros((), dtype=torch.long, device=model.device)
         # Graphs have fixed addresses, so the running request's cache is copied here.
         self.allocate_cache()
@@ -70,11 +78,11 @@ class Stage:
         torch.cuda.synchronize()
         # Pieces talk only through the tensors above, which live outside the pool,
         # so sharing the pool cannot overwrite anything a later piece needs.
-        pool = torch.cuda.graph_pool_handle()
+        self.pool = home.pool if home else torch.cuda.graph_pool_handle()
         self.pieces = []
         for i in pieces:
             graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, pool=pool):
+            with torch.cuda.graph(graph, pool=self.pool):
                 self._piece(i)
             self.pieces.append(graph.replay)
 
@@ -97,7 +105,7 @@ class Stage:
     # How this stage keeps its cache and runs attention
 
     def allocate_cache(self):
-        self.kv = State(self.model, MAX_POSITIONS).kv
+        self.kv = State(self.model, MAX_POSITIONS).kv if self.home is self else self.home.kv
 
     def save(self, i, q, k, v):
         self.kv[i, 0].index_copy_(2, self.positions, k)
@@ -108,10 +116,10 @@ class Stage:
         return self.attended
 
     def load(self, state):
-        if self.resident is not state:
+        if self.home.resident is not state:
             n = state.length
             self.kv[..., :n, :].copy_(state.kv[..., :n, :])
-            self.resident = state
+            self.home.resident = state
 
     def store(self, state, start, end):
         state.kv[..., start:end, :].copy_(self.kv[..., start:end, :])
@@ -219,6 +227,7 @@ class LeanModel:
         cos, sin = target.model.rotary_emb(probe, torch.arange(MAX_POSITIONS, device=device)[None])
         self.cos, self.sin = cos[:, None], sin[:, None]
         self.full = Stage(self, CHUNK)
+        self.stages = [Stage(self, n, self.full) for n in range(1, CHUNK)] + [self.full]  # by length - 1
         self.single = FastDecodeStage(self) if device == "cuda" else None
         self.fast_attention = self.single is not None and self.single.matches_reference()
         if not self.fast_attention:
@@ -270,44 +279,30 @@ class LeanModel:
         mask = None
         if start and n > 1:
             mask = torch.ones(n, start + n, dtype=torch.bool, device=self.device).tril(start)[None, None]
-        tokens = torch.tensor([ids], device=self.device)
-        if n != CHUNK:
-            return Chunk(state, n, final, mask, self.embed(tokens))
-        self.full.load(state)
-        self.full.tokens.copy_(tokens)
-        self.full.positions.copy_(torch.arange(start, start + n, device=self.device))
-        return Chunk(state, n, final, mask, None)
+        stage = self.stages[n - 1]
+        stage.load(state)
+        stage.tokens.copy_(torch.tensor([ids], device=self.device))
+        stage.positions.copy_(torch.arange(start, start + n, device=self.device))
+        return Chunk(state, n, final, mask, stage)
 
     def advance(self, chunk, layers):
         """Run up to `layers` more layers. Returns True when the chunk is finished."""
-        step = self._staged_layer if chunk.hidden is None else self._direct_layer
+        stage = chunk.stage
         for i in range(chunk.layer, min(chunk.layer + layers, self.layer_count)):
-            step(chunk, i)
+            stage.pieces[i]()
+            # After the last layer's keys and values, only a next token needs more work.
+            if chunk.final or i + 1 < self.layer_count:
+                stage.attend(i, chunk.end, chunk.mask)
             chunk.layer = i + 1
         if chunk.layer < self.layer_count:
             return False
-        if chunk.hidden is None:
-            if chunk.final:
-                self.full.pieces[-1]()
-            self.full.store(chunk.state, chunk.start, chunk.end)
-        chunk.state.length = chunk.end
+        if chunk.final:
+            stage.pieces[-1]()
+        stage.store(chunk.state, chunk.start, chunk.end)
         return True
 
-    def _staged_layer(self, chunk, i):
-        self.full.pieces[i]()
-        # After the last layer's keys and values, only a next token needs more work.
-        if chunk.final or i + 1 < self.layer_count:
-            self.full.attend(i, chunk.end, chunk.mask)
-
-    def _direct_layer(self, chunk, i):
-        kv, span = chunk.state.kv, slice(chunk.start, chunk.end)
-        q, k, v = self.project(i, chunk.hidden, self.cos[:, :, span], self.sin[:, :, span])
-        kv[i, 0, :, :, span] = k
-        kv[i, 1, :, :, span] = v
-        chunk.hidden = self.finish(i, chunk.hidden, self.attend(i, q, kv, chunk.end, chunk.mask))
-
     def first_token(self, chunk):
-        return self._read(self.full.out_token if chunk.hidden is None else self.next_token(chunk.hidden))
+        return self._read(chunk.stage.out_token)
 
     def snapshot(self, state, start, end):
         return state.kv[..., start:end, :].clone()
