@@ -30,6 +30,8 @@ The speedup varies between Colab sessions. An earlier one gave 2.05x and 2.16x: 
 
 Every prefill chunk length has its own graphs. All public prompts are multiples of 128 tokens, so this does not show above. On random traces with other lengths it cut Burst p95 time to first token by 4 to 13% (`results/short-chunks.txt`). Setup takes about 12 s and about 2.5 GiB of GPU memory in total, most of which PyTorch's peak counter does not show.
 
+On 16 random traces that were not used for tuning, every token was exact. The speedup was 1.82x to 2.62x on Burst and 1.78x to 2.37x on Pressure, with one trial each (`results/random-traces.txt`).
+
 ## Run on a Colab T4
 
 Open `colab.ipynb` in Colab, select a T4 GPU and run every cell. It clones this repository, so there is nothing to upload.
@@ -66,7 +68,7 @@ Other tools:
 | `python tools/version_times.py` | Times two versions of the engine on the same random traces |
 | `python tools/probe.py` | Cost of each pass, and whether caches are bit-identical |
 | `python tools/profile_decode.py` | GPU kernels inside one decode |
-| `python tools/envelope.py` | Scores random traces drawn from the official limits |
+| `python tools/envelope.py` | Scores random traces drawn from the official limits. Saved output: `results/random-traces.txt` |
 | `python tools/simulate.py` | Tries scheduler settings on a virtual clock |
 | `python tools/gaps.py results/practice.json` | Explains the worst streaming gaps |
 | `python tools/fullsize_check.py` | Memory check on a random model of the real size |
