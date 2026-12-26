@@ -157,7 +157,7 @@ class FastDecodeStage(Stage):
 
     Between attentions. K with V, and gate with up, are multiplied as one stacked
     matrix. Q stays apart: stacking it makes cuBLAS pick a kernel that rounds
-    differently. Casts are folded into the operation that needs them.
+    differently. Q and K are rotated together.
 
     `matches_reference` checks all of this bit for bit before the stage is used.
     """
@@ -180,11 +180,9 @@ class FastDecodeStage(Stage):
         self.new = torch.zeros(m.layer_count, m.heads + 2 * m.kv_heads, m.head_dim, dtype=m.dtype, device=m.device)
         self.new_kv = self.new[:, m.heads:].view(m.layer_count, 2, m.kv_heads, 1, 1, m.head_dim)
 
-        # FP32 tensors, not numbers: they make PyTorch compute in FP32 without a separate cast.
-        scale = math.sqrt(m.layers[0].self_attn.scaling)  # applied to both Q and K
-        self.query_scale = torch.tensor([scale], device=m.device)
-        self.kv_scale = torch.tensor([scale, 1.0], device=m.device).view(2, 1, 1, 1, 1).expand(2, 1, self.repeats, 1, 1)
-        self.zero = torch.zeros(1, device=m.device)
+        self.scale = math.sqrt(m.layers[0].self_attn.scaling)  # applied to both Q and K
+        self.kv_scale = torch.tensor([self.scale, 1.0], device=m.device).view(2, 1, 1, 1, 1).expand(2, 1, self.repeats, 1, 1)
+        self.entry = wide(2, m.kv_heads, 1, 1, m.head_dim)  # this layer's new K and V, cast
         half = m.head_dim // 2
         self.sign = torch.ones(m.head_dim, dtype=m.dtype, device=m.device)
         self.sign[:half] = -1
@@ -211,10 +209,10 @@ class FastDecodeStage(Stage):
             self.project(i, self.residual[0])
 
     def norm(self, layer, x):
-        """Qwen2RMSNorm. Squares of FP16 numbers are exact in FP32."""
-        mean = torch.addcmul(self.zero, x, x).mean(-1, keepdim=True)
-        scaled = torch.mul(x, torch.rsqrt(mean + layer.variance_epsilon), out=torch.empty_like(x))
-        return layer.weight * scaled
+        """Qwen2RMSNorm, with one cast and one copy fewer."""
+        wide = x.float()
+        mean = (wide * wide).mean(-1, keepdim=True)
+        return layer.weight * wide.mul_(torch.rsqrt(mean + layer.variance_epsilon)).to(x.dtype)
 
     def project(self, i, x):
         m, new = self.model, self.new[i]
@@ -231,7 +229,8 @@ class FastDecodeStage(Stage):
         qk, half = new[:m.heads + m.kv_heads], m.head_dim // 2
         swapped = torch.cat((qk[:, half:], qk[:, :half]), dim=-1)
         torch.add(qk * self.cos[0, 0], swapped * self.sin[0, 0], out=qk)
-        torch.mul(new[:m.heads, None], self.query_scale, out=self.wide_query)
+        torch.mul(new[:m.heads, None].float(), self.scale, out=self.wide_query)
+        self.entry.copy_(self.new_kv[i])
 
     def finish(self, i, x, attended):
         layer, mlp = self.model.layers[i], self.model.layers[i].mlp
@@ -273,12 +272,11 @@ class FastDecodeStage(Stage):
         m = self.model
         slot = self.slots[self.resident]
         newest = slot[..., end - 1:end, :].unbind(0)
-        entries = self.new_kv.unbind(0)
         heads = slot[..., :end, :].reshape(m.layer_count, 2, m.heads, end, m.head_dim)
         keys, values = heads[:, 0].transpose(2, 3).unbind(0), heads[:, 1].unbind(0)
 
         def attend(i):
-            torch.mul(entries[i], self.kv_scale, out=newest[i])
+            torch.mul(self.entry, self.kv_scale, out=newest[i])
             weights = torch.softmax(torch.bmm(self.wide_query, keys[i]), dim=-1)
             torch.bmm(weights, values[i], out=self.wide_output)
         return attend
