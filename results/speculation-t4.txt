@@ -1,0 +1,20 @@
+# Output of `python tools/speculation.py` on a Colab T4, 26 December 2026
+DRAFT burst: 276 tokens in 95 passes, 2.91 per pass, mean pass size 5.3, by request [1.1, 7.7, 7.7, 7.7, 1.5, 7.7, 7.7, 7.7, 1.1, 7.7, 7.7, 1.4]
+ROUND burst: wrong 0 of 276, drift median 0.0156 p99 0.0312 max 0.0469, margins {'<=0': 1, '<=0.0625': 7, '<=0.125': 11, '<=0.25': 17, '<=0.5': 34}
+DRAFT pressure: 308 tokens in 131 passes, 2.35 per pass, mean pass size 5.9, by request [1.7, 2.5, 1.6, 1.2, 7.5, 7.5, 7.5, 7.5, 7.5, 7.5, 7.5, 7.5]
+ROUND pressure: wrong 0 of 308, drift median 0.0156 p99 0.0312 max 0.0312, margins {'<=0': 3, '<=0.0625': 13, '<=0.125': 19, '<=0.25': 28, '<=0.5': 48}
+DRAFT text and code: 558 tokens in 368 passes, 1.52 per pass, mean pass size 4.7, by request [1.2, 3.4, 2.6, 2.1, 1.1, 4.4, 7.8, 1.3, 2.2, 1.5, 1.1, 1.2, 1.6, 1.1, 1.4, 1.1, 1.0, 1.1]
+ROUND text and code: wrong 0 of 558, drift median 0.0156 p99 0.0625 max 0.0938, margins {'<=0': 2, '<=0.0625': 12, '<=0.125': 22, '<=0.25': 50, '<=0.5': 82}
+DRAFT random tokens: 297 tokens in 101 passes, 2.94 per pass, mean pass size 4.6, by request [4.9, 4.6, 2.9, 2.7, 5.2, 2.0, 2.0, 1.0, 2.0, 1.0]
+ROUND random tokens: wrong 0 of 297, drift median 0.0078 p99 0.0234 max 0.0312, margins {'<=0': 0, '<=0.0625': 4, '<=0.125': 13, '<=0.25': 22, '<=0.5': 39}
+ROUND batch of 4: wrong 0 of 512, drift median 0.0156 p99 0.0469 max 0.0469, margins {'<=0': 1, '<=0.0625': 13, '<=0.125': 14, '<=0.25': 26, '<=0.5': 48}
+ROUND batch of 8: wrong 0 of 512, drift median 0.0156 p99 0.0469 max 0.0625, margins {'<=0': 1, '<=0.0625': 13, '<=0.125': 14, '<=0.25': 26, '<=0.5': 48}
+TIME after 128 tokens, ms by pass size: {1: 18.6, 2: 19.4, 3: 19.8, 4: 19.6, 6: 19.8, 8: 19.8, 12: 21.8, 16: 21.9}
+TIME after 640 tokens, ms by pass size: {1: 19.2, 2: 21.0, 3: 21.2, 4: 21.3, 6: 21.3, 8: 21.3, 12: 23.3, 16: 23.7}
+TIME Transformers batch of 1: 36.0 ms
+TIME Transformers batch of 4: 47.8 ms
+TIME Transformers batch of 8: 51.8 ms
+# drift: largest change in the ten best scores against one-token decoding. margins: how many choices had
+# their top two scores at most this far apart. A choice can flip when its margin is within twice the drift.
+# So guessing is fast (8 tokens cost about 2 ms more than 1) but it is not exact by construction: no token
+# was wrong here, yet several choices were close enough to flip. The engine does not use it.

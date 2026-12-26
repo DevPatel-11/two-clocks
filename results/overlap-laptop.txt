@@ -1,0 +1,9 @@
+# Output of `python tools/overlap.py` on an RTX 3050 Laptop, 26 December 2026. Not a T4 result.
+# Random weights, real layer sizes, 14 of 28 layers, 384 tokens cached, 128-token chunk.
+# Times are the median of 20 runs, for the first and the second piece of work.
+fast attention True
+decode + chunk  in turn  finished at [14.9, 42.5] ms, same bits 24 of 24, largest difference 0
+decode + chunk  together finished at [26.3, 39.8] ms, same bits 24 of 24, largest difference 0
+decode + decode in turn  finished at [15.2, 30.6] ms, same bits 24 of 24, largest difference 0
+decode + decode together finished at [28.4, 28.4] ms, same bits 3 of 24, largest difference 4.711
+# The changed bits look like a memory conflict between the graphs, not rounding. Cause not found.

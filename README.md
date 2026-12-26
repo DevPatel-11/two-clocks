@@ -69,6 +69,8 @@ Other tools:
 | `python tools/probe.py` | Cost of each pass, and whether caches are bit-identical |
 | `python tools/profile_decode.py` | GPU kernels inside one decode |
 | `python tools/envelope.py` | Scores random traces drawn from the official limits. Saved output: `results/random-traces.txt` |
+| `python tools/speculation.py` | Would guessing several tokens per pass be faster, and still exact? Not used. Saved output: `results/speculation-t4.txt` |
+| `python tools/overlap.py` | Would two passes on two CUDA streams be faster? Not used. Saved output: `results/overlap-laptop.txt` |
 | `python tools/simulate.py` | Tries scheduler settings on a virtual clock |
 | `python tools/gaps.py results/practice.json` | Explains the worst streaming gaps |
 | `python tools/fullsize_check.py` | Memory check on a random model of the real size |
