@@ -2,7 +2,7 @@
 
 An exact-output serving engine for Qwen2.5-1.5B on one T4. It has three parts:
 
-1. **Cheaper passes.** Everything between two attention calls is captured once as a CUDA graph and replayed. The kernels and tensor shapes stay the same, so FP16 results stay bit-identical.
+1. **Cheaper passes.** Everything between two attention calls is captured once as a CUDA graph and replayed. Each running request also keeps its attention cache ready to use, so switching between requests copies nothing. FP16 results stay bit-identical, and the engine checks that at startup before it uses its fastest decode.
 2. **Deadline scheduling.** Each stream has a deadline for its next token. Spare time goes to prefill, which can pause between layers, or to the stream closest to finishing. Queued requests with short outputs are admitted a little early, because they free a slot sooner.
 3. **Chunk reuse.** A prefill chunk is copied when an earlier request in the same replay had the same tokens up to that point.
 
@@ -16,7 +16,7 @@ Requests are never batched together. On a T4, none of 768 batched decodes matche
 
 ## Results
 
-Public workloads on a Colab T4, median of three trials. Every token matches the reference. The raw trials are in `results/practice.json`.
+Public workloads on a Colab T4, median of three trials. Every token matches the reference. The raw trials are in `results/practice.json`. This table was measured before the faster decode below.
 
 | | `baseline` | `ablation` | `optimized` | Speedup |
 | --- | --- | --- | --- | --- |
@@ -28,7 +28,16 @@ Public workloads on a Colab T4, median of three trials. Every token matches the 
 
 The speedup varies between Colab sessions. Two others gave 2.05x and 2.16x, and 2.07x and 2.22x: there the baseline was slower on both workloads, and our Burst time was 1 to 2% lower.
 
-Every prefill chunk length has its own graphs. All public prompts are multiples of 128 tokens, so this does not show above. On random traces with other lengths it cut Burst p95 time to first token by 4 to 13% (`results/short-chunks.txt`). Setup takes about 12 s and about 2.5 GiB of GPU memory in total, most of which PyTorch's peak counter does not show.
+**Faster decode, 26 December.** The old decode copied a request's whole attention cache each time the engine switched requests. Its cost grew with the prompt, and a benchmark on one request could not show it (`results/decode-versions.txt`). One full practice run with the new decode, compared with the old one in the same Colab session:
+
+| | Old decode | New decode | Speedup over `baseline` |
+| --- | --- | --- | --- |
+| Burst p95 time to first token | 3,932 ms | 3,550 ms | 2.40x |
+| Pressure p95 worst gap | 183 ms | 156 ms | 2.63x |
+
+Every token was exact. The baseline was slow in that session. Against the faster baseline in the table above, the same times would give 2.23x and 2.32x. The raw file of that run was lost when Colab disconnected, so `results/practice.json` will be measured again.
+
+Every prefill chunk length has its own graphs. All public prompts are multiples of 128 tokens, so this does not show above. On random traces with other lengths it cut Burst p95 time to first token by 4 to 13% (`results/short-chunks.txt`). Setup takes about 13 s and about 5.3 GiB of GPU memory in total. PyTorch's peak counter shows about 7 GiB with the model, and misses the memory the driver holds for the graphs.
 
 On 16 random traces that were not used for tuning, every token was exact. The speedup was 1.82x to 2.62x on Burst and 1.78x to 2.37x on Pressure, with one trial each (`results/random-traces.txt`).
 
