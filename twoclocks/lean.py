@@ -16,6 +16,7 @@ A prefill chunk can stop after any layer and resume later.
 """
 import gc
 import math
+import weakref
 
 import torch
 from transformers.integrations.sdpa_attention import sdpa_attention_forward
@@ -133,6 +134,9 @@ class Stage:
         state.kv[..., start:end, :].copy_(self.kv[..., start:end, :])
         state.length = end
 
+    def forget(self):
+        self.resident = None
+
     def attend_all(self, end):
         """Return attend(i) for one single-token pass over a cache of `end` tokens."""
         return lambda i: self.attend(i, end, None)
@@ -142,80 +146,168 @@ class Stage:
 
 
 class FastDecodeStage(Stage):
-    """Single-token stage with most of attention moved into the graphs.
+    """Single-token stage: same bits, about half the kernels, no cache copies.
 
-    For one unmasked token with grouped KV heads, PyTorch uses its "math"
-    attention: cast to FP32, scale, repeat the KV heads, multiply, softmax,
-    multiply, cast back. Only the last two multiplies and the softmax depend on
-    the cache length. The cache here is therefore stored already cast, scaled
-    and repeated, and those three kernels are all that runs outside the graphs.
-    `matches_reference` checks the bits before this stage is used.
+    Attention. For one unmasked token with grouped KV heads, PyTorch uses its
+    "math" attention: cast to FP32, scale, repeat the KV heads, multiply,
+    softmax, multiply, cast back. Only the last two multiplies and the softmax
+    depend on the cache length. Each running request therefore keeps its cache
+    already cast, scaled and repeated in a slot, and only new entries are added.
+    Attention runs outside the graphs, so it can read any slot.
+
+    Between attentions. K with V, and gate with up, are multiplied as one stacked
+    matrix. Q stays apart: stacking it makes cuBLAS pick a kernel that rounds
+    differently. Casts are folded into the operation that needs them.
+
+    `matches_reference` checks all of this bit for bit before the stage is used.
     """
+    SLOTS = 8  # requests that can be active at once
 
-    def __init__(self, model):
+    def __init__(self, model, stack=True):
+        self.stack = stack
         super().__init__(model, 1)
 
     def allocate_cache(self):
         m = self.model
-        make = lambda *shape: torch.zeros(shape, dtype=torch.float32, device=m.device)
         self.repeats = m.heads // m.kv_heads
-        self.scale = math.sqrt(m.layers[0].self_attn.scaling)  # applied to both q and k
-        self.keys = make(m.layer_count, m.heads, MAX_POSITIONS, m.head_dim)
-        self.values = make(m.layer_count, m.heads, MAX_POSITIONS, m.head_dim)
-        self.wide_query, self.wide_output = make(m.heads, 1, m.head_dim), make(m.heads, 1, m.head_dim)
-        self.new_kv = State(m, 1).kv  # this token's entries, as the request stores them
+        wide = lambda *shape: torch.zeros(shape, dtype=torch.float32, device=m.device)
+        self.slots = [wide(m.layer_count, 2, m.kv_heads, self.repeats, MAX_POSITIONS, m.head_dim)
+                      for _ in range(self.SLOTS)]
+        self.owners, self.filled = [lambda: None] * self.SLOTS, [0] * self.SLOTS
+        self.clock, self.used = 0, [0] * self.SLOTS
+        self.wide_query, self.wide_output = wide(m.heads, 1, m.head_dim), wide(m.heads, 1, m.head_dim)
+        # This token's rotated Q and K and its V, by layer: [layer, Q heads + K heads + V heads, dim].
+        self.new = torch.zeros(m.layer_count, m.heads + 2 * m.kv_heads, m.head_dim, dtype=m.dtype, device=m.device)
+        self.new_kv = self.new[:, m.heads:].view(m.layer_count, 2, m.kv_heads, 1, 1, m.head_dim)
 
-    def widen(self, x):
-        """[..., kv_heads, n, dim] to FP32 with every head repeated."""
-        return x.float().repeat_interleave(self.repeats, dim=-3)
+        # FP32 tensors, not numbers: they make PyTorch compute in FP32 without a separate cast.
+        scale = math.sqrt(m.layers[0].self_attn.scaling)  # applied to both Q and K
+        self.query_scale = torch.tensor([scale], device=m.device)
+        self.kv_scale = torch.tensor([scale, 1.0], device=m.device).view(2, 1, 1, 1, 1).expand(2, 1, self.repeats, 1, 1)
+        self.zero = torch.zeros(1, device=m.device)
+        half = m.head_dim // 2
+        self.sign = torch.ones(m.head_dim, dtype=m.dtype, device=m.device)
+        self.sign[:half] = -1
 
-    def save(self, i, q, k, v):
-        self.new_kv[i, 0].copy_(k)
-        self.new_kv[i, 1].copy_(v)
-        self.keys[i].index_copy_(1, self.positions, self.widen(k[0]) * self.scale)
-        self.values[i].index_copy_(1, self.positions, self.widen(v[0]))
-        self.wide_query.copy_(q[0].float() * self.scale)
+        if self.stack:
+            attention, mlp = [x.self_attn for x in m.layers], [x.mlp for x in m.layers]
+            self.kv_weights = [torch.cat((a.k_proj.weight, a.v_proj.weight)).t() for a in attention]
+            self.kv_biases = [torch.cat((a.k_proj.bias, a.v_proj.bias)) for a in attention]
+            self.gate_up_weights = [torch.cat((x.gate_proj.weight, x.up_proj.weight)).t() for x in mlp]
 
-    def attention_output(self):
-        return self.wide_output.to(self.model.dtype).view(1, 1, -1)
+    # Between attentions. Hidden states are [1, hidden] here.
+
+    def _piece(self, i):
+        m = self.model
+        if i == 0:
+            self.cos.copy_(m.cos.index_select(2, self.positions))
+            self.sin.copy_(m.sin.index_select(2, self.positions) * self.sign)
+            self.residual.copy_(m.embed(self.tokens))
+        else:
+            self.finish(i - 1, self.residual[0], self.wide_output.to(m.dtype).view(1, -1))
+        if i == m.layer_count:
+            self.out_token.copy_(m.next_token(self.residual))
+        else:
+            self.project(i, self.residual[0])
+
+    def norm(self, layer, x):
+        """Qwen2RMSNorm. Squares of FP16 numbers are exact in FP32."""
+        mean = torch.addcmul(self.zero, x, x).mean(-1, keepdim=True)
+        scaled = torch.mul(x, torch.rsqrt(mean + layer.variance_epsilon), out=torch.empty_like(x))
+        return layer.weight * scaled
+
+    def project(self, i, x):
+        m, new = self.model, self.new[i]
+        h = self.norm(m.layers[i].input_layernorm, x)
+        attn = m.layers[i].self_attn
+        parts = [(layer.weight.t(), layer.bias) for layer in (attn.q_proj, attn.k_proj, attn.v_proj)]
+        if self.stack:
+            parts[1:] = [(self.kv_weights[i], self.kv_biases[i])]
+        outputs = new.view(1, -1).split([weight.shape[1] for weight, _ in parts], dim=-1)
+        for (weight, bias), out in zip(parts, outputs):
+            # addmm, as in the reference: adding the bias separately would round twice.
+            torch.addmm(bias, h, weight, out=out)
+        # Rotate Q and K together. The sign of _rotate_half is already in self.sin.
+        qk, half = new[:m.heads + m.kv_heads], m.head_dim // 2
+        swapped = torch.cat((qk[:, half:], qk[:, :half]), dim=-1)
+        torch.add(qk * self.cos[0, 0], swapped * self.sin[0, 0], out=qk)
+        torch.mul(new[:m.heads, None], self.query_scale, out=self.wide_query)
+
+    def finish(self, i, x, attended):
+        layer, mlp = self.model.layers[i], self.model.layers[i].mlp
+        x = x + torch.mm(attended, layer.self_attn.o_proj.weight.t())
+        h = self.norm(layer.post_attention_layernorm, x)
+        if self.stack:
+            gate, up = torch.mm(h, self.gate_up_weights[i]).chunk(2, dim=-1)
+        else:
+            gate, up = torch.mm(h, mlp.gate_proj.weight.t()), torch.mm(h, mlp.up_proj.weight.t())
+        torch.add(x, torch.mm(mlp.act_fn(gate) * up, mlp.down_proj.weight.t()), out=self.residual[0])
+
+    # Cache slots
 
     def load(self, state):
-        if self.resident is not state:
-            n = state.length
-            self.keys[:, :, :n].copy_(self.widen(state.kv[:, 0, 0, :, :n]) * self.scale)
-            self.values[:, :, :n].copy_(self.widen(state.kv[:, 1, 0, :, :n]))
-            self.resident = state
+        """Give `state` a slot and fill in what it lacks."""
+        owners = [owner() for owner in self.owners]
+        if state in owners:
+            slot = owners.index(state)
+        else:
+            free = [i for i, owner in enumerate(owners) if owner is None]
+            slot = free[0] if free else min(range(self.SLOTS), key=lambda i: self.used[i])
+            self.owners[slot], self.filled[slot] = weakref.ref(state), 0
+        self.clock += 1
+        self.used[slot] = self.clock
+        start, end = self.filled[slot], state.length
+        if start < end:
+            entries = state.kv[:, :, 0, :, None, start:end]
+            torch.mul(entries, self.kv_scale, out=self.slots[slot][..., start:end, :])
+        self.resident = slot
 
     def store(self, state, start, end):
-        state.kv[..., start:end, :].copy_(self.new_kv)
-        state.length = end
+        state.kv[..., start:end, :].copy_(self.new_kv.view(state.kv[..., start:end, :].shape))
+        state.length = self.filled[self.resident] = end
+
+    def forget(self):
+        self.owners, self.resident = [lambda: None] * self.SLOTS, None
 
     def attend_all(self, end):
-        keys = self.keys[:, :, :end].transpose(2, 3).unbind(0)
-        values = self.values[:, :, :end].unbind(0)
+        m = self.model
+        slot = self.slots[self.resident]
+        newest = slot[..., end - 1:end, :].unbind(0)
+        entries = self.new_kv.unbind(0)
+        heads = slot[..., :end, :].reshape(m.layer_count, 2, m.heads, end, m.head_dim)
+        keys, values = heads[:, 0].transpose(2, 3).unbind(0), heads[:, 1].unbind(0)
 
         def attend(i):
+            torch.mul(entries[i], self.kv_scale, out=newest[i])
             weights = torch.softmax(torch.bmm(self.wide_query, keys[i]), dim=-1)
             torch.bmm(weights, values[i], out=self.wide_output)
         return attend
 
     def matches_reference(self):
-        """Compare with Transformers' attention, bit for bit, on random inputs."""
+        """Compare whole decodes with the plain one-token stage, bit for bit, on random caches."""
         m = self.model
         noise = torch.Generator(m.device).manual_seed(0)
-        state = State(m, MAX_POSITIONS)
-        state.kv.normal_(generator=noise).mul_(4)
-        for end in (1, 2, 3, 17, 128, 129, 300, 511, MAX_POSITIONS):
-            q = torch.empty(1, m.heads, 1, m.head_dim, dtype=m.dtype, device=m.device).normal_(generator=noise).mul_(4)
-            state.length, self.resident = end, None
-            self.load(state)
-            self.wide_query.copy_(q[0].float() * self.scale)
-            attend = self.attend_all(end)
-            for i in (0, m.layer_count - 1):
-                attend(i)
-                if not torch.equal(self.attention_output(), m.attend(i, q, state.kv, end, None)):
-                    return False
-        self.resident = None
+        start = State(m, MAX_POSITIONS)
+        start.kv.normal_(generator=noise).mul_(4)
+        for n in (1, 2, 3, 17, 127, 128, 300, 511, MAX_POSITIONS - 1):
+            token = 7 * n % len(m.ids)
+            plain, fast = State(m, n + 1), State(m, n + 1)
+            for state in (plain, fast):
+                state.kv.copy_(start.kv[..., :n + 1, :])
+                state.length = n
+            chunk = m.begin(plain, [token])
+            m.advance(chunk, m.layer_count)
+            m.run_single(self, fast, token)
+            if not torch.equal(plain.kv, fast.kv) or m.first_token(chunk) != m._read(self.out_token):
+                return False
+        # The cache shows every layer's output except the last one's.
+        for _ in range(8):
+            x, attended = (torch.empty(1, 1, m.hidden, dtype=m.dtype, device=m.device).normal_(generator=noise)
+                           for _ in range(2))
+            self.finish(m.layer_count - 1, x[0], attended[0])
+            if not torch.equal(self.residual, m.finish(m.layer_count - 1, x, attended)):
+                return False
+        self.forget()
         return True
 
 
@@ -249,14 +341,20 @@ class LeanModel:
     def build_stages(self):
         self.full = Stage(self, CHUNK)
         self.stages = [Stage(self, n, self.full) for n in range(1, CHUNK)] + [self.full]  # by length - 1
-        self.single = FastDecodeStage(self) if self.device == "cuda" else None
-        self.fast_attention = self.single is not None and self.single.matches_reference()
-        if not self.fast_attention:
+        # The fastest decode that passes its own check on this GPU and model.
+        self.decode_kind, self.single = "plain", None
+        for kind, stack in (("stacked", True), ("fast", False)) if self.device == "cuda" else ():
+            stage = FastDecodeStage(self, stack)
+            if stage.matches_reference():
+                self.decode_kind, self.single = kind, stage
+                break
+        if self.single is None:
             self.single = Stage(self, 1)
 
     def forget(self):
         """Drop every reference to request state."""
-        self.single.resident = self.full.resident = None
+        self.single.forget()
+        self.full.forget()
 
     # The parts of a layer, shared by graphs and direct passes
 
@@ -344,7 +442,11 @@ class LeanModel:
 
     def decode(self, state, token):
         """Feed one committed token and return the next one."""
-        stage, n = self.single, state.length
+        self.run_single(self.single, state, token)
+        return self._read(self.single.out_token)
+
+    def run_single(self, stage, state, token):
+        n = state.length
         stage.load(state)
         stage.tokens.fill_(token)
         stage.positions.fill_(n)
@@ -354,4 +456,3 @@ class LeanModel:
             attend(i)
         stage.pieces[-1]()
         stage.store(state, n, n + 1)
-        return self._read(stage.out_token)

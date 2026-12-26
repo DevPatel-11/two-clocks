@@ -89,8 +89,9 @@ class GpuFp16Tests(unittest.TestCase):
         """KV caches must equal Transformers' bit for bit, whatever the slicing."""
         context = tiny_context("cuda", torch.float16)
         lean, runs = LeanModel(context.target, "cuda"), []
-        self.assertTrue(lean.fast_attention, "fast attention fell back to the slow path")
-        for n, layers in ((1, 1), (127, 2), (128, 1), (129, 3), (300, 2), (768, 1)):
+        self.assertNotEqual(lean.decode_kind, "plain", "the fast decode failed its own check")
+        # Ten requests, more than the decode stage has cache slots.
+        for n, layers in ((1, 1), (127, 2), (128, 1), (129, 3), (300, 2), (768, 1), (2, 1), (64, 3), (200, 2), (257, 1)):
             prompt = [(7 * i * i + n) % 997 for i in range(n)]
             cache, state = DynamicCache(), State(lean, n + 6)
             for i in range(0, n, 128):
@@ -100,7 +101,7 @@ class GpuFp16Tests(unittest.TestCase):
                 while not lean.advance(chunk, layers):
                     pass
             runs.append((n, cache, state))
-        for step in range(6):  # interleaved, so the working cache is swapped every time
+        for step in range(6):  # interleaved, so slots are taken over every time
             for n, cache, state in runs:
                 out = context.target(input_ids=torch.tensor([[step + n]], device="cuda"),
                                      past_key_values=cache, use_cache=True).logits[0, -1]

@@ -31,11 +31,11 @@ def random_model():
 
 
 def skip_short_chunk_graphs():
-    """Only the 128-token graphs are needed here, and the rest would not fit."""
+    """Only full chunks, and single tokens for the self-check, are needed here. The rest would not fit."""
     build = lean_module.Stage.__init__
 
     def init(self, model, n, home=None):
-        if home is None or n == CHUNK:
+        if home is None or n == 1:
             build(self, model, n, home)
     lean_module.Stage.__init__ = init
 
@@ -93,11 +93,12 @@ def run(jobs, together):
 @torch.inference_mode()
 def main():
     skip_short_chunk_graphs()
+    FastDecodeStage.SLOTS = 1  # each decode here has a stage of its own
     lean = LeanModel(random_model(), "cuda")
     one, two = torch.cuda.Stream(), torch.cuda.Stream()
     torch.cuda.synchronize()
     with torch.cuda.stream(two):
-        second = FastDecodeStage(lean)  # a second decode needs graphs of its own
+        second = FastDecodeStage(lean, lean.single.stack)  # a second decode needs graphs of its own
     torch.cuda.synchronize()
 
     noise = torch.Generator("cuda").manual_seed(1)
@@ -107,7 +108,7 @@ def main():
 
     def fresh():
         lean.forget()
-        second.resident = None
+        second.forget()
         states = [State(lean, 832) for _ in range(2)]
         for state, original in zip(states, originals):
             state.kv.copy_(original.kv)
@@ -117,7 +118,7 @@ def main():
     ids = [(i * 7919) % 150000 for i in range(CHUNK)]
     pairs = {"decode + chunk": lambda s: [(one, decode_parts(lean, lean.single, s[0], 5)), (two, chunk_parts(lean, s[1], ids))],
              "decode + decode": lambda s: [(one, decode_parts(lean, lean.single, s[0], 5)), (two, decode_parts(lean, second, s[1], 9))]}
-    print("fast attention", lean.fast_attention, flush=True)
+    print("decode kind", lean.decode_kind, flush=True)
     for name, jobs in pairs.items():
         expected = None
         for together in (False, True):

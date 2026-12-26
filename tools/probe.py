@@ -88,7 +88,7 @@ def main():
         return state, lean.first_token(chunk)
 
     report = {"gpu": torch.cuda.get_device_name(0), "build_s": round(build_s, 1), "build_gpu_mib": round(build_mib),
-              "fast_attention": lean.fast_attention}
+              "decode_kind": lean.decode_kind}
     states, wrong = [], 0
     for p, cache, want in zip(prompts, ref_caches, ref_tokens):
         state, token = prefill(p)
