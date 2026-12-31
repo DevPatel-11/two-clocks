@@ -1,14 +1,32 @@
-# One decode on a Colab T4, old and new, 26 December 2026. Median ms on the real model.
+# One decode on a Colab T4, old and first new version, 26 December 2026. Median ms on the real model.
 # Old is commit d18f9d9. "In turn" switches to another of eight requests for every decode.
 tokens cached                      128     400     760
 old, one request                 17.88   18.38   19.00
 old, eight requests in turn      18.71   20.93   23.79
-new, one request                 17.38   17.83   18.38
-new, eight requests in turn      17.39   17.84   18.48
+first, one request               17.38   17.83   18.38
+first, eight requests in turn    17.39   17.84   18.48
 
-# GPU work in one decode
+# Public workloads, old then first new version, one session on 26 December, every token exact. Printed summary
+# only: Colab disconnected before the raw file was saved.
+old      Burst p95 first token 3932 ms   Pressure p95 worst gap 183.0 ms
+first    Burst p95 first token 3550 ms   Pressure p95 worst gap 156.4 ms
+
+# Second step: casts done once by themselves instead of inside mixed-type operations. T4, 31 December 2026
+# The GPU slows as it warms up, so the two versions took turns on a warm GPU (72 to 80 C). In this order,
+# with eight requests in turn:
+tokens cached                      128     400     760
+first                            18.02   18.52   19.15
+final                            17.74   18.26   18.83
+first                            18.66   19.08   20.12
+final                            18.13   18.91   20.07
+first                            18.56   19.01   20.07
+final                            17.98   18.54   19.42
+# So the second step saves 0 to 3%. An earlier comparison ran the final version first, on a cooler GPU, and
+# showed 4%: 16.69, 17.18, 17.75 against 17.49, 17.87, 18.46. That overstates it.
+
+# GPU work in one decode, 26 December
 old   17.4 ms in 1538 kernels and copies
-new   16.7 ms in  896 kernels and copies
+first 16.7 ms in  896 kernels and copies
 
 # Is a stacked matrix multiply bit-identical to separate ones? 12 inputs on each of 28 layers
 K with V             336 of 336, used
@@ -16,5 +34,5 @@ gate with up         336 of 336, used
 Q with K             272 of 336, not used: cuBLAS picks another kernel
 Q with K and V       204 of 336, not used
 
-# Output of `python tools/probe.py` with the new decode
+# Output of `python tools/probe.py` with the first new decode, 26 December
 {"gpu": "Tesla T4", "build_s": 12.6, "build_gpu_mib": 5448, "decode_kind": "stacked", "wrong_tokens": 0, "caches_bit_identical": 8, "last_chunks_bit_identical": "256 of 256", "last_chunk_ms_median_max": [27.0, 33.2], "hf_decode": {"launch_ms": 34.44, "total_ms": 36.66}, "hf_chunk_128": {"launch_ms": 34.3, "total_ms": 36.75}, "decode": {"launch_ms": 18.44, "total_ms": 18.78}, "chunk_32_after_384": {"launch_ms": 6.72, "total_ms": 22.07}, "chunk_100_after_384": {"launch_ms": 7.13, "total_ms": 27.92}, "chunk_128_after_0": {"launch_ms": 13.09, "total_ms": 31.01}, "chunk_128_after_384": {"launch_ms": 6.34, "total_ms": 29.87}, "chunk_128_after_640": {"launch_ms": 6.86, "total_ms": 30.93}, "peak_mib": 7041}
