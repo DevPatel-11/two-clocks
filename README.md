@@ -16,30 +16,24 @@ Requests are never batched together. On a T4, none of 768 batched decodes matche
 
 ## Results
 
-Public workloads on a Colab T4, median of three trials. Every token matches the reference. The raw trials are in `results/practice.json`. This table was measured before the faster decode below.
+Public workloads on a Colab T4, 31 December, median of three trials. Every token matches the reference. The raw trials are in `results/practice.json`.
 
 | | `baseline` | `ablation` | `optimized` | Speedup |
 | --- | --- | --- | --- | --- |
-| Burst p95 time to first token | 7,910 ms | 4,309 ms | 3,990 ms | 1.98x |
-| Pressure p95 worst gap | 362 ms | 187 ms | 181 ms | 2.00x |
-| Pressure p95 time to first token | 11,987 ms | 6,961 ms | 6,897 ms | |
-| Burst makespan | 11,172 ms | 6,508 ms | 6,525 ms | |
-| Pressure makespan | 13,317 ms | 8,059 ms | 8,042 ms | |
+| Burst p95 time to first token | 8,516 ms | 3,903 ms | 3,602 ms | 2.36x |
+| Pressure p95 worst gap | 392 ms | 165 ms | 147 ms | 2.67x |
+| Pressure p95 time to first token | 12,417 ms | 6,233 ms | 6,188 ms | |
+| Burst makespan | 12,003 ms | 5,876 ms | 5,832 ms | |
+| Pressure makespan | 13,810 ms | 7,201 ms | 7,293 ms | |
+| Peak memory, Burst / Pressure | 3,044 / 3,058 MiB | 6,866 / 6,975 MiB | 6,866 / 6,965 MiB | |
 
-The speedup varies between Colab sessions. Two others gave 2.05x and 2.16x, and 2.07x and 2.22x: there the baseline was slower on both workloads, and our Burst time was 1 to 2% lower.
+On 16 random traces that were not used for tuning, every token was exact. The speedup was 2.07x to 3.16x on Burst and 1.72x to 2.62x on Pressure, with one trial each (`results/random-traces.txt`).
 
-**Faster decode, 26 December.** The old decode copied a request's whole attention cache each time the engine switched requests. Its cost grew with the prompt, and a benchmark on one request could not show it (`results/decode-versions.txt`). One full practice run with the new decode, compared with the old one in the same Colab session:
+Times vary between Colab sessions, and within one: a decode got about 9% slower as the GPU warmed up. The baseline always runs first, so this should not flatter our speedup. Our fastest baseline so far, on 25 December, took 7,910 ms and 362 ms. Against it, the times above would give 2.20x and 2.47x.
 
-| | Old decode | New decode | Speedup over `baseline` |
-| --- | --- | --- | --- |
-| Burst p95 time to first token | 3,932 ms | 3,550 ms | 2.40x |
-| Pressure p95 worst gap | 183 ms | 156 ms | 2.63x |
-
-Every token was exact. The baseline was slow in that session. Against the faster baseline in the table above, the same times would give 2.23x and 2.32x. The raw file of that run was lost when Colab disconnected, so `results/practice.json` will be measured again.
+**What the decode change did.** The old decode copied a request's whole attention cache each time the engine switched requests. Its cost grew with the prompt, and a benchmark on one request could not show it. In one session on 26 December, removing the copy cut Burst p95 time to first token from 3,932 to 3,550 ms and the Pressure p95 worst gap from 183 to 156 ms (`results/decode-versions.txt`).
 
 Every prefill chunk length has its own graphs. All public prompts are multiples of 128 tokens, so this does not show above. On random traces with other lengths it cut Burst p95 time to first token by 4 to 13% (`results/short-chunks.txt`). Setup takes about 13 s and about 5.3 GiB of GPU memory in total. PyTorch's peak counter shows about 7 GiB with the model, and misses the memory the driver holds for the graphs.
-
-On 16 random traces that were not used for tuning, every token was exact. The speedup was 1.82x to 2.62x on Burst and 1.78x to 2.37x on Pressure, with one trial each (`results/random-traces.txt`).
 
 ## Run on a Colab T4
 
