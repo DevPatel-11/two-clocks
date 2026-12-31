@@ -38,18 +38,20 @@ def run_variant(context, variant, fixture, trials):
 
 
 def run_practice(context, inputs, variants, trials=3):
-    workloads, summary = {}, {}
-    for name, fixture in inputs.items():
-        expected = {r["request_id"]: oracle_tokens(context.target, context.device, r) for r in fixture}
-        workloads[name], summary[name] = {}, {}
-        for variant in variants:
+    expected = {name: {r["request_id"]: oracle_tokens(context.target, context.device, r) for r in fixture}
+                for name, fixture in inputs.items()}
+    workloads, summary = {name: {} for name in inputs}, {name: {} for name in inputs}
+    # Our engines keep their buffers between replays. Running a whole variant at a time
+    # finishes the baseline before they exist, so its peak memory is its own.
+    for variant in variants:
+        for name, fixture in inputs.items():
             records = run_variant(context, variant, fixture, trials)
             for n, trial in enumerate(records):
-                for rid, want in expected.items():
+                for rid, want in expected[name].items():
                     at = first_mismatch(want, trial["token_ids"][rid])
                     if at is not None:
                         print(f"MISMATCH {name}/{variant} trial {n} {rid}: first differs at token {at}")
-            rows = [summarize(fixture, t, expected) for t in records]
+            rows = [summarize(fixture, t, expected[name]) for t in records]
             merged = {k: statistics.median(r[k] for r in rows) for k in rows[0]}
             merged["exact_fraction"] = min(r["exact_fraction"] for r in rows)
             merged["peak_allocated_mib"] = max(t["peak_allocated_mib"] for t in records)
